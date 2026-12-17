@@ -1,0 +1,8 @@
+name: hello_gate
+nodes:
+  - id: write
+    worker: workers/work.py:run
+    kind: bounded            # bounded = repair loop + PreStop gates; script = run once, no gates
+    role: worker             # model role from models.yaml
+    artifacts: {note: note.md}
+final_node: write

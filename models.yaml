@@ -1,0 +1,189 @@
+# agent-forge model routing
+# =========================
+# Roles (orchestrator / worker / verifier / any custom name) map to concrete models.
+# A named *profile* is one complete role->model mapping. Swap vendors by switching
+# profile; nothing else in a workflow changes.
+#
+# Which profile is active (first match wins):
+#   1. LLMClient(..., profile="...")           (programmatic)
+#   2. $AGENT_FORGE_PROFILE                     e.g.  export AGENT_FORGE_PROFILE=anthropic
+#   3. default_profile below
+#
+# Override a single role's model without editing this file:
+#   export AGENT_FORGE_MODEL_VERIFIER=openai/gpt-6.2-sol       (AGENT_FORGE_MODEL_<ROLE>)
+#
+# Where this file is looked up: explicit path, $AGENT_FORGE_MODELS, ./models.yaml,
+# then the copy packaged with agent-forge.
+#
+# The default profile is `mock`, so everything runs offline with no API key and no
+# cost. To use real models:
+#   pip install "agent-forge[llm]"
+#   export ANTHROPIC_API_KEY=...        (or OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY)
+#   export AGENT_FORGE_PROFILE=anthropic     (or change default_profile below)
+#
+# Model strings use LiteLLM conventions: anthropic/<id>, openai/<id>, gemini/<id>,
+# ollama_chat/<tag> (+ api_base), openrouter/<vendor>/<id>.
+# The identifiers below were current in December 2026. Model line-ups change often:
+# swap in whatever is current for your account; no code change is needed.
+#
+# Per-role keys:
+#   model               required
+#   temperature         default 0.2; null = do not send it
+#   max_tokens          default 4096
+#   api_base            custom endpoint (Ollama, proxies, gateways)
+#   api_key_env         NAME of the env var holding the key (never put a key in this file);
+#                       omit to use the provider's standard variable
+#   fallbacks           models tried in order once the primary runs out of transient retries;
+#                       each entry is a model string or a mapping of role keys
+#   extra               passed straight to the provider call (e.g. reasoning_effort)
+#   cost_per_1k_input / cost_per_1k_output   USD; override the provider-reported price
+#   native_json_schema  true/false forces native structured output on/off; omit to auto-detect
+#   timeout_s           overrides defaults.timeout_s
+#
+# A role that a profile does not define falls back to that profile's `worker`.
+
+default_profile: mock
+
+defaults:
+  json_repair_retries: 2    # re-prompts after malformed / schema-invalid JSON
+  transient_retries: 3      # per model: rate limits, timeouts, connection errors, 5xx
+  timeout_s: 120
+  backoff_base_s: 1.0       # exponential backoff with jitter: base * 2^n, capped
+  backoff_max_s: 30.0
+
+profiles:
+
+  # Offline, deterministic, free. Structured calls return a minimal schema-valid stub
+  # unless the caller supplies a MockProvider responder.
+  mock:
+    description: Offline deterministic provider (no network, no keys, no cost)
+    roles:
+      orchestrator: {model: mock/orchestrator, temperature: 0.0, max_tokens: 4096}
+      worker:       {model: mock/worker,       temperature: 0.0, max_tokens: 4096}
+      verifier:     {model: mock/verifier,     temperature: 0.0, max_tokens: 4096}
+
+  # Needs ANTHROPIC_API_KEY
+  anthropic:
+    description: Claude for every role
+    roles:
+      orchestrator:
+        model: anthropic/claude-opus-5-5
+        temperature: 0.2
+        max_tokens: 8192
+        fallbacks: [anthropic/claude-sonnet-5-5]
+      worker:
+        model: anthropic/claude-haiku-5-5
+        temperature: 0.2
+        max_tokens: 4096
+        fallbacks: [anthropic/claude-sonnet-5-5]
+      verifier:
+        model: anthropic/claude-sonnet-5-5
+        temperature: 0.0
+        max_tokens: 4096
+        fallbacks: [anthropic/claude-haiku-5-5]
+
+  # Needs OPENAI_API_KEY
+  openai:
+    description: OpenAI GPT for every role
+    roles:
+      orchestrator:
+        model: openai/gpt-6.2-astra
+        temperature: 0.2
+        max_tokens: 8192
+        fallbacks: [openai/gpt-6.2-sol]
+      worker:
+        model: openai/gpt-6-luna
+        temperature: 0.2
+        max_tokens: 4096
+        fallbacks: [openai/gpt-6.2-sol]
+      verifier:
+        model: openai/gpt-6.2-sol
+        temperature: 0.0
+        max_tokens: 4096
+        fallbacks: [openai/gpt-6-luna]
+
+  # Needs GEMINI_API_KEY (Google AI Studio). For Vertex AI use vertex_ai/<id> instead.
+  gemini:
+    description: Google Gemini for every role
+    roles:
+      orchestrator:
+        model: gemini/gemini-4-carbon
+        temperature: 0.2
+        max_tokens: 8192
+        fallbacks: [gemini/gemini-4-hydrogen]
+      worker:
+        model: gemini/gemini-3.8-flash
+        temperature: 0.2
+        max_tokens: 4096
+        fallbacks: [gemini/gemini-4-hydrogen]
+      verifier:
+        model: gemini/gemini-4-hydrogen
+        temperature: 0.0
+        max_tokens: 4096
+        fallbacks: [gemini/gemini-3.8-flash]
+
+  # Needs OPENROUTER_API_KEY. One key, many vendors: openrouter/<vendor>/<model>.
+  openrouter:
+    description: Any vendor through OpenRouter with a single key
+    roles:
+      orchestrator:
+        model: openrouter/anthropic/claude-fable-5.2
+        temperature: 0.2
+        max_tokens: 8192
+        fallbacks: [openrouter/openai/gpt-6.2-astra]
+      worker:
+        model: openrouter/deepseek/deepseek-v4-flash
+        temperature: 0.2
+        max_tokens: 4096
+        fallbacks: [openrouter/google/gemini-4-hydrogen]
+      verifier:
+        model: openrouter/openai/gpt-6.2-sol
+        temperature: 0.0
+        max_tokens: 4096
+        fallbacks: [openrouter/google/gemini-4-hydrogen]
+
+  # Fully local, no key: `ollama serve`, then `ollama pull <tag>` for each tag below.
+  # Use the ollama_chat/ prefix (chat endpoint), not ollama/. Any pulled tag works.
+  local-ollama:
+    description: Local models served by Ollama
+    roles:
+      orchestrator:
+        model: ollama_chat/llama3.1
+        api_base: http://localhost:11434
+        temperature: 0.2
+        max_tokens: 4096
+        timeout_s: 300
+      worker:
+        model: ollama_chat/llama3.1
+        api_base: http://localhost:11434
+        temperature: 0.2
+        max_tokens: 4096
+        timeout_s: 300
+      verifier:
+        model: ollama_chat/llama3.1
+        api_base: http://localhost:11434
+        temperature: 0.0
+        max_tokens: 4096
+        timeout_s: 300
+
+  # Recommended production shape: a frontier orchestrator, a cheap high-volume worker,
+  # and a verifier from a DIFFERENT vendor so the checker does not share the writer's
+  # blind spots. Needs ANTHROPIC_API_KEY, GEMINI_API_KEY and OPENAI_API_KEY.
+  mixed:
+    description: Frontier orchestrator + cheap worker + cross-vendor verifier
+    roles:
+      orchestrator:
+        model: anthropic/claude-opus-5-5
+        temperature: 0.2
+        max_tokens: 8192
+        fallbacks: [openai/gpt-6.2-astra]
+      worker:
+        model: gemini/gemini-3.8-flash
+        temperature: 0.2
+        max_tokens: 4096
+        fallbacks: [anthropic/claude-haiku-5-5]
+      verifier:
+        model: openai/gpt-6.2-sol
+        temperature: 0.0
+        max_tokens: 4096
+        fallbacks: [anthropic/claude-sonnet-5-5]

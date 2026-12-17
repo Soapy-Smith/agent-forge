@@ -1,0 +1,24 @@
+name: verified_brief
+final_node: synthesize
+nodes:
+  - id: discover            # Branch A: supporting evidence
+    worker: workers/discover.py:run
+    kind: bounded
+    role: worker
+    output_schema: EvidencePacket
+    input_keys: [question, max_claims]
+    artifacts: {evidence: evidence/discover.json}
+  - id: challenge           # Branch B: counter-evidence, runs in parallel with discover
+    worker: workers/challenge.py:run
+    kind: bounded
+    role: verifier
+    output_schema: EvidencePacket
+    input_keys: [question, max_claims]
+    artifacts: {evidence: evidence/challenge.json}
+  - id: synthesize          # fan-in: merge both packets into one bounded, cited brief
+    worker: workers/synthesize.py:run
+    depends_on: [discover, challenge]
+    kind: bounded
+    role: orchestrator
+    output_schema: DraftArtifact
+    artifacts: {brief: brief.md, evidence: evidence.json}

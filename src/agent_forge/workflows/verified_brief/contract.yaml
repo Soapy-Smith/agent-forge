@@ -1,0 +1,94 @@
+# verified_brief - the definition of done for a cited research / due-diligence brief.
+# Workers may edit the run workspace; they can never edit this file, workflow.yaml, evals/, workers/,
+# mock.py or the bundled corpus.
+name: verified_brief
+version: 0.2.0
+description: >
+  Answer a question from a read-only corpus with a brief built only from verbatim, whole-sentence
+  quotes of the sources. Supporting and adversarial evidence are gathered in parallel; the brief is
+  rendered deterministically from the verified claims. The gate proves that each quote exists, that
+  a claim adds no figure, word or negation to its quote, and that reported counter-evidence is shown.
+  It cannot prove that a claim which shortens its quote still means the same: review the claim-to-quote
+  table in the approval package for that.
+
+inputs:
+  question:   {type: string,  required: true,  description: The question the brief must answer.}
+  audience:   {type: string,  required: false, default: an investment committee, description: Who the brief is for.}
+  max_claims: {type: integer, required: false, default: 6, description: Maximum claims per evidence branch (enforced by the gate).}
+
+# Checked at the end of the run by the runtime, and per node by the outputs_exist gate below.
+required_outputs:
+  - {name: brief,    path: brief.md,      description: The cited brief (markdown), rendered from the verified claims.}
+  - {name: evidence, path: evidence.json, description: The brief with its claims quotes sources and corpus file hashes.}
+
+# The tool list is the boundary: only these four tools exist for the workers, so there is no network
+# access to forbid separately. To allow the web, add fetch_url here AND set policy.network_allowlist.
+allowed_tools: [search_corpus, read_file, write_file, list_dir]
+# Workers only ever write JSON and markdown. Anything executable is refused.
+forbidden_actions:
+  - write:*.py
+  - write:*.sh
+
+max_attempts: 3
+# Retrieval is cached per node, so a run needs 8 + 9 + 2 tool calls and each retry adds 1 or 2.
+# 3 attempts on every node is 27; 40 leaves headroom without hiding a runaway loop.
+tool_budget: 40
+cost_cap_usd: 1.00
+timeout_s: 600
+
+immutable_paths: [contract.yaml, workflow.yaml, "evals/**", "workers/**", mock.py, "corpus/**"]
+
+gates:
+  PreToolUse:
+    - name: no_secrets_in_writes
+      type: builtin
+      target: no_secrets
+      matcher: "^write_file$"
+  PostToolUse:
+    - name: written_file_size
+      type: builtin
+      target: max_file_size
+      matcher: "^write_file$"
+      config: {max_bytes: 262144}
+  PreStop:
+    - name: outputs_exist
+      type: builtin
+      target: required_outputs_exist
+    - name: contract_outputs_exist
+      type: builtin
+      target: required_outputs_exist
+      matcher: "^synthesize$"
+      config: {use_contract_outputs: true}
+    - name: verify_evidence
+      type: python
+      target: evals/verify_claims.py:gate
+      matcher: "^(discover|challenge)$"
+      config: {kind: evidence, min_claims: 1}
+    - name: verify_brief
+      type: python
+      target: evals/verify_claims.py:gate
+      matcher: "^synthesize$"
+      config: {kind: draft}
+  OnError:
+    - name: fatal_tool_errors
+      type: python
+      target: evals/on_error.py:gate
+
+# Every line below names the defect code(s) of evals/verify_claims.py that enforce it.
+definition_of_done:
+  - "Every source is a file of the corpus, with its excerpt, title and content hash re-read from disk (SOURCE_FABRICATED, SOURCE_EXCLUDED, SOURCE_TITLE_MISMATCH, SOURCE_HASH_MISMATCH)."
+  - "Every claim cites a source and quotes one or more whole sentences of it, verbatim (CITATION_MISSING, QUOTE_NOT_IN_SOURCE, QUOTE_NOT_WHOLE_SENTENCE, QUOTE_TOO_SHORT)."
+  - "No claim adds a figure, a word or a negation to its quote, or reorders it (CLAIM_EXCEEDS_QUOTE)."
+  - "Each evidence branch answers the run's question, stays within max_claims, reports sentences that address the question and both sides of every detected figure conflict (QUESTION_MISMATCH, TOO_MANY_CLAIMS, EVIDENCE_SUPPRESSED, CONFLICT_UNREPORTED)."
+  - "The brief's claims and sources are exactly claims and sources of the accepted upstream evidence (CLAIM_NOT_IN_EVIDENCE, CLAIM_ALTERED, SOURCES_MISMATCH, UPSTREAM_TAMPERED)."
+  - "Every upstream counter-claim is in the brief and is shown in its own words under 'Contested or adverse evidence' in brief.md (CONTRADICTION_UNADDRESSED)."
+  - "The body of the brief is the deterministic rendering of its claims, caveats and sources; the title only reuses words of the question (BODY_NOT_RENDERED, TITLE_UNSUPPORTED, UNCITED_STATEMENT, RAW_HTML, CODE_FENCE, HEADING_NOT_ALLOWED)."
+  - "Every upstream gap is repeated in the caveats, and a brief without claims states that the corpus holds no evidence (GAP_DROPPED, GAP_NOT_STATED, GAP_NOT_MEANINGFUL)."
+  - "brief.md and evidence.json on disk are exactly the accepted output (BRIEF_MISMATCH, ARTIFACT_MISMATCH, ARTIFACT_MISSING)."
+
+# The brief contains no free model prose (claims are extractive, the body and caveats are rendered),
+# so approval is optional. Set required: true to end every run in AWAITING_APPROVAL until a human
+# runs `agent-forge approve`; do that for any use where an omitted qualifier in a claim would matter.
+approval:
+  required: false
+  high_consequence_tools: []

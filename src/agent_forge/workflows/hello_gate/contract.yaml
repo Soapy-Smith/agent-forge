@@ -1,0 +1,55 @@
+# The contract is the boundary every runtime layer enforces. Nothing here is a prompt.
+name: hello_gate
+version: 0.1.0
+description: >
+  Write a short markdown note about a topic. A starter pack: replace the worker and the
+  gate with your own, keep the shape.
+
+inputs:
+  topic:
+    type: string
+    required: true
+    description: What the note is about.
+  audience:
+    type: string
+    required: false
+    default: a busy engineer
+    description: Who will read it.
+
+required_outputs:
+  - name: note
+    path: note.md
+    description: The finished note.
+
+# "<kind>:<glob>"  kinds: tool | write | read | network
+forbidden_actions:
+  - "tool:fetch_url"
+  - "network:*"
+allowed_tools: [read_file, write_file, list_dir]
+
+max_attempts: 3        # bounded repair loop: generate -> gates -> repair, at most 3 times
+tool_budget: 10        # tool calls per run
+cost_cap_usd: 0.25
+timeout_s: 120
+
+gates:
+  PreStop:             # run after every attempt; all must allow before the node is ACCEPTED
+    - name: outputs_exist
+      type: builtin
+      target: required_outputs_exist
+      config: {use_contract_outputs: true}
+    - name: no_placeholders
+      type: builtin
+      target: no_placeholder_text
+    - name: note_quality
+      type: python
+      target: evals/check.py:check
+      config: {path: note.md, min_words: 40, required_headings: ["## Summary", "## Next steps"]}
+
+definition_of_done:
+  - note.md exists in the workspace and contains no placeholder text
+  - the note has at least 40 words
+  - the note has a "## Summary" and a "## Next steps" section
+
+approval:
+  required: false      # true = the run ends AWAITING_APPROVAL until `agent-forge approve`

@@ -1,0 +1,1446 @@
+"""agent-forge command line.
+
+    agent-forge run verified_brief --input question="..."
+    agent-forge inspect <run_id> / resume <run_id> / approve <run_id> --reviewer NAME
+
+Exit codes: 0 = ACCEPTED / AWAITING_APPROVAL, 2 = BLOCKED, 3 = EXHAUSTED, 4 = FAILED,
+1 = usage or configuration error (bad arguments, invalid contract, unknown run, refused
+resume or approval...), 130 = interrupted (Ctrl-C; the run can be resumed).
+"""
+# ruff: noqa: B008  (typer declares options as call defaults)
+from __future__ import annotations
+
+import asyncio
+import functools
+import importlib.metadata
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import typer
+import yaml
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+from typer.core import TyperGroup
+
+from agent_forge import __version__, engine
+from agent_forge.runtime import audit
+from agent_forge.runtime.contracts import (
+    ContractError,
+    discover_workflows,
+    load_contract,
+    load_policy,
+    load_workflow,
+    resolve_callable,
+    validate_inputs,
+)
+from agent_forge.runtime.gates import BUILTIN_GATES
+from agent_forge.runtime.graph import Graph, GraphNode
+from agent_forge.runtime.llm import ModelsConfigError, load_models_config
+from agent_forge.runtime.state import RunStore, new_run_id, read_trace
+from agent_forge.runtime.types import Contract, HookEvent, WorkflowSpec
+
+EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
+STATUS_EXIT = {
+    "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
+    "BLOCKED": EXIT_BLOCKED, "EXHAUSTED": EXIT_EXHAUSTED, "FAILED": EXIT_FAILED, "REJECTED": EXIT_FAILED,
+}
+STATUS_STYLE = {
+    "ACCEPTED": "green", "APPROVED": "bold green", "AWAITING_APPROVAL": "yellow", "RUNNING": "cyan",
+    "BLOCKED": "red", "EXHAUSTED": "red", "FAILED": "bold red", "REJECTED": "bold red", "SKIPPED": "dim",
+    "INTERRUPTED": "yellow",
+}
+BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "fetch_url"}
+# Standard key variable per LiteLLM vendor prefix, used only to report "set / not set".
+VENDOR_KEY_ENV = {
+    "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY", "mistral": "MISTRAL_API_KEY", "groq": "GROQ_API_KEY",
+    "azure": "AZURE_API_KEY", "xai": "XAI_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
+}
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_STATE: dict[str, Any] = {"debug": False, "explicit_exit": False, "run_id": None}
+
+out = Console()
+err = Console(stderr=True)
+
+
+class _ForgeGroup(TyperGroup):
+    """Exit code 2 is reserved for BLOCKED, so click's usage errors (normally 2) become 1."""
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        _STATE["explicit_exit"] = False
+        _STATE["run_id"] = None
+        try:
+            return super().main(*args, **kwargs)
+        except SystemExit as exc:
+            if exc.code == 2 and not _STATE["explicit_exit"]:
+                raise SystemExit(EXIT_ERROR) from None
+            raise
+
+
+app = typer.Typer(
+    name="agent-forge", cls=_ForgeGroup, no_args_is_help=True, add_completion=False,
+    pretty_exceptions_enable=False, rich_markup_mode=None,
+    help="Model-agnostic agent runtime: contracts, deterministic gates, bounded repair loops, audit trails.",
+)
+
+
+# --------------------------------------------------------------------------- #
+# plumbing
+# --------------------------------------------------------------------------- #
+
+
+class CliError(Exception):
+    """A user-facing error: printed without a traceback, exit code 1."""
+
+
+def _exit(code: int) -> None:
+    _STATE["explicit_exit"] = True
+    raise typer.Exit(code)
+
+
+def _guard(fn):
+    """Turn expected errors into one readable line + exit 1 (full traceback with --debug)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except (typer.Exit, typer.Abort, SystemExit):
+            raise
+        except (CliError, ContractError, engine.EngineError, ModelsConfigError, FileNotFoundError) as exc:
+            if _STATE["debug"]:
+                raise
+            err.print(f"[bold red]error:[/] {escape(str(exc))}")
+            _exit(EXIT_ERROR)
+        except KeyboardInterrupt:
+            rid = _STATE.get("run_id") or "<run_id>"
+            err.print(f"[yellow]interrupted[/] - state is on disk; continue with `agent-forge resume {rid}`")
+            _exit(130)
+        except Exception as exc:  # last line of defence: still no traceback by default
+            if _STATE["debug"]:
+                raise
+            err.print(f"[bold red]error:[/] {type(exc).__name__}: {escape(str(exc))}  (re-run with --debug)")
+            _exit(EXIT_ERROR)
+
+    return wrapper
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"agent-forge {_pkg_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root(
+    debug: bool = typer.Option(False, "--debug", help="Show full tracebacks instead of one-line errors."),
+    version: bool = typer.Option(False, "--version", callback=_version_callback, is_eager=True,
+                                 help="Print the version and exit."),
+) -> None:
+    _STATE["debug"] = debug
+
+
+def _pkg_version() -> str:
+    try:
+        return importlib.metadata.version("agent-forge")
+    except importlib.metadata.PackageNotFoundError:
+        return __version__
+
+
+def _runs_root(runs_root: Path | None) -> Path:
+    return Path(runs_root).resolve() if runs_root else engine.default_runs_root()
+
+
+def _open_run(run_id: str, runs_root: Path | None) -> RunStore:
+    root = _runs_root(runs_root)
+    if not _RUN_ID_RE.match(run_id or ""):
+        raise CliError(f"invalid run id {run_id!r}")
+    if not (root / run_id / "state.json").is_file():
+        known = [r["run_id"] for r in engine.list_runs(root)][:5]
+        hint = f"; most recent: {', '.join(known)}" if known else "; no runs there yet"
+        raise CliError(f"no run {run_id!r} under {root}{hint}")
+    return RunStore.open(root, run_id)
+
+
+def _status_text(status: str | None) -> str:
+    status = status or "?"
+    style = STATUS_STYLE.get(status)
+    return f"[{style}]{status}[/]" if style else status
+
+
+def _json_out(obj: Any) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2, default=str) + "\n")
+    sys.stdout.flush()
+
+
+# --------------------------------------------------------------------------- #
+# inputs
+# --------------------------------------------------------------------------- #
+
+_TRUE, _FALSE = {"true", "1", "yes", "y", "on"}, {"false", "0", "no", "n", "off"}
+
+
+def coerce_value(raw: str, type_name: str, key: str = "") -> Any:
+    """Convert one ``--input key=value`` string to the type the contract declares."""
+    where = f"input '{key}': " if key else ""
+    try:
+        if type_name == "string":
+            return raw
+        if type_name == "integer":
+            return int(raw.strip())
+        if type_name == "number":
+            return float(raw.strip())
+        if type_name == "boolean":
+            low = raw.strip().lower()
+            if low in _TRUE:
+                return True
+            if low in _FALSE:
+                return False
+            raise ValueError("expected true/false")
+        if type_name == "array":
+            text = raw.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+                if not isinstance(value, list):
+                    raise ValueError("expected a JSON list")
+                return value
+            return [part.strip() for part in text.split(",") if part.strip()]
+        if type_name == "object":
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("expected a JSON object")
+            return value
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise CliError(f"{where}cannot read {raw!r} as {type_name}: {exc}") from exc
+    return raw
+
+
+def load_inputs_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise CliError(f"inputs file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+        raise CliError(f"{path}: cannot parse: {exc}") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise CliError(f"{path}: top level must be a mapping of input name -> value")
+    return data
+
+
+def build_inputs(contract: Contract, pairs: list[str] | None, inputs_file: Path | None) -> dict[str, Any]:
+    """Merge --inputs-file and --input pairs (pairs win), coercing pair values by declared type."""
+    inputs: dict[str, Any] = load_inputs_file(inputs_file) if inputs_file else {}
+    for pair in pairs or []:
+        if "=" not in pair:
+            raise CliError(f"--input expects key=value, got {pair!r}")
+        key, _, raw = pair.partition("=")
+        key = key.strip()
+        spec = contract.inputs.get(key)
+        # an undeclared key is passed through so validate_inputs can report it with a suggestion
+        inputs[key] = coerce_value(raw, spec.type, key) if spec else raw
+    return inputs
+
+
+# --------------------------------------------------------------------------- #
+# live progress: tail the run's hash-chained trace from a thread
+# --------------------------------------------------------------------------- #
+
+
+def format_trace_event(ev: dict[str, Any]) -> str | None:
+    """One human line for the trace events worth watching; None for the rest."""
+    kind, node = ev.get("kind"), ev.get("node_id", "")
+    if kind == "run.offline":
+        return "[dim]offline: using the pack's deterministic mock responder[/]"
+    if kind == "run.serialised":
+        return "[yellow]note:[/] nodes run one at a time (bounded nodes without declared artifacts)"
+    if kind == "node.start":
+        return f"[cyan]>[/] {node}: started"
+    if kind == "node.reused":
+        return f"[dim]= {node}: reused (inputs unchanged)[/]"
+    if kind == "node.skipped":
+        return f"[dim]- {node}: skipped (upstream {ev.get('blocked_by', '?')} did not pass)[/]"
+    if kind == "loop.attempt.end":
+        codes = ", ".join(dict.fromkeys(ev.get("defects") or []))
+        tail = f" - defects: {codes}" if codes else ""
+        if ev.get("error"):
+            tail += f" - error: {str(ev['error'])[:120]}"
+        return f"  {node}: attempt {ev.get('attempt')} -> {ev.get('decision')}{escape(tail)}"
+    if kind == "loop.escalate":
+        return f"  {node}: stalled on {', '.join(ev.get('codes') or [])}; escalating to role '{ev.get('to_role')}'"
+    if kind == "loop.terminal":
+        return f"  {node}: {_status_text(ev.get('state'))} ({escape(str(ev.get('reason', '')))})"
+    if kind == "node.end" and ev.get("status") not in ("ok", None):
+        return f"[red]x[/] {node}: {ev.get('status')}"
+    return None
+
+
+class TraceTail:
+    """Print progress lines while a run executes, by following trace.jsonl from a daemon thread.
+
+    The engine has no callback API; the trace is the single source of truth, so the CLI reads it
+    exactly as an outside observer (or `tail -f`) would.
+    """
+
+    def __init__(self, path: Path, console: Console, interval: float = 0.15):
+        self.path, self.console, self.interval = Path(path), console, interval
+        self._offset = self.path.stat().st_size if self.path.exists() else 0
+        self._buf = b""
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="agent-forge-trace-tail", daemon=True)
+
+    def start(self) -> TraceTail:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self._drain()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._drain()
+
+    def _drain(self) -> None:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self._offset)
+                chunk = f.read()
+        except OSError:
+            return
+        self._offset += len(chunk)
+        self._buf += chunk
+        *lines, self._buf = self._buf.split(b"\n")
+        for raw in lines:
+            try:
+                line = format_trace_event(json.loads(raw))
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if line:
+                self.console.print(line, soft_wrap=True)
+
+
+def _execute(coro_factory, trace_path: Path, progress: bool) -> engine.RunResult:
+    tail = TraceTail(trace_path, err).start() if progress else None
+    try:
+        return asyncio.run(coro_factory())
+    finally:
+        if tail:
+            tail.stop()
+
+
+# --------------------------------------------------------------------------- #
+# rendering
+# --------------------------------------------------------------------------- #
+
+
+def _defect_codes(defects: list[Any] | None) -> str:
+    codes: dict[str, int] = {}
+    for d in defects or []:
+        code = d.get("code", "?") if isinstance(d, dict) else str(d)
+        codes[code] = codes.get(code, 0) + 1
+    return ", ".join(f"{c} x{n}" if n > 1 else c for c, n in codes.items())
+
+
+def _attempt_count(value: Any) -> str:
+    if isinstance(value, list):
+        return str(len(value))
+    return str(value) if value not in (None, "") else "-"
+
+
+def _nodes_table(nodes: dict[str, dict[str, Any]], order: list[str] | None = None) -> Table:
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    for col in ("node", "status", "attempts", "unresolved defects", "reason"):
+        table.add_column(col, overflow="fold")
+    for nid in order or list(nodes):
+        info = nodes.get(nid) or {}
+        status = info.get("status") or info.get("loop_state") or info.get("graph_status") or "-"
+        table.add_row(nid, _status_text(status), _attempt_count(info.get("attempts")),
+                      escape(_defect_codes(info.get("defects"))) or "-", escape(str(info.get("reason") or "")))
+    return table
+
+
+def _fmt_cap(value: Any) -> str:
+    try:
+        return "unlimited" if value is None or float(value) == float("inf") else f"{float(value):g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _budget_line(budget: dict[str, Any]) -> str:
+    if not budget:
+        return "budget: nothing recorded yet (the run did not get as far as its first attempt)"
+    cost, cap = float(budget.get("cost_usd") or 0), budget.get("cost_cap_usd")
+    tokens = int(budget.get("prompt_tokens") or 0) + int(budget.get("completion_tokens") or 0)
+    return (f"cost ${cost:.4f} / ${_fmt_cap(cap)}   tool calls {budget.get('tool_calls', 0)} / "
+            f"{_fmt_cap(budget.get('tool_budget'))}   tokens {tokens}")
+
+
+def artifact_paths(contract: Contract | None, workspace: Path) -> list[tuple[str, Path, bool]]:
+    """(name, absolute path, exists) for every output the contract requires."""
+    if contract is None:
+        return []
+    return [(o.name, workspace / o.path, (workspace / o.path).is_file()) for o in contract.required_outputs]
+
+
+def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
+    out.print()
+    out.print(f"[bold]run[/] {result.run_id}   {_status_text(result.status)}")
+    if result.reason:
+        out.print(f"reason: {escape(result.reason)}")
+    out.print(_nodes_table(result.nodes))
+    if result.reused:
+        out.print(f"[dim]reused from the previous run: {', '.join(result.reused)}[/]")
+    out.print(_budget_line(result.budget))
+    arts = artifact_paths(contract, result.run_dir / "workspace")
+    for name, path, exists in arts:
+        out.print(f"output {name}: {path}" + ("" if exists else "  [red](missing)[/]"), soft_wrap=True)
+    if result.approval_package:
+        out.print(f"approval package: {result.approval_package}", soft_wrap=True)
+    for hint in _next_steps(result.status, result.run_id):
+        out.print(f"[dim]next:[/] {hint}", soft_wrap=True)
+    key = next((p for _, p, exists in arts if exists), None)
+    if key and STATUS_EXIT.get(result.status) == EXIT_OK:
+        out.print(f"artifact: {key}", soft_wrap=True)
+
+
+def _next_steps(status: str, run_id: str) -> list[str]:
+    if status == "AWAITING_APPROVAL":
+        return [f"review the approval package, then: agent-forge approve {run_id} --reviewer <name>  (or --reject)"]
+    if status in ("BLOCKED", "EXHAUSTED", "FAILED"):
+        return [f"agent-forge inspect {run_id}    (per-node defects and the trace summary)",
+                f"agent-forge resume {run_id}     (retry the unfinished nodes; accepted ones are reused)",
+                "artifacts of nodes that did not pass were moved to workspace/rejected/<node>/"]
+    return []
+
+
+def _load_contract_quiet(workflow_dir: str | Path | None) -> Contract | None:
+    if not workflow_dir:
+        return None
+    try:
+        return load_contract(Path(workflow_dir), strict=False)
+    except (ContractError, OSError):
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# run / resume
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+@_guard
+def run(
+    workflow: str = typer.Argument(..., metavar="WORKFLOW",
+                                help="Workflow name (see `agent-forge workflows`) or path to a pack."),
+    input_: list[str] = typer.Option(None, "--input", "-i", metavar="KEY=VALUE",
+                                     help="Workflow input; repeatable. Coerced to the contract's type."),
+    inputs_file: Path = typer.Option(None, "--inputs-file", help="JSON or YAML file of inputs."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live [$AGENT_FORGE_RUNS or ./runs]."),
+    run_id: str = typer.Option(None, "--run-id", help="Use this run id instead of a generated one."),
+    profile: str = typer.Option(None, "--profile", help="Model profile from models.yaml [$AGENT_FORGE_PROFILE]."),
+    models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
+    policy: Path = typer.Option(None, "--policy", help="Path to policy.yaml."),
+    corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Read-only corpus for search_corpus [<pack>/corpus]."),
+    approve_tool: list[str] = typer.Option(None, "--approve-tool", metavar="NAME",
+                                           help="Pre-approve a tool that policy holds for a human; repeatable."),
+    force: list[str] = typer.Option(None, "--force", metavar="NODE", help="Re-run this node even if reusable."),
+    tool_budget: int = typer.Option(None, "--tool-budget", min=0,
+                                    help="Tool-call budget for this run instead of the contract's."),
+    as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON (no progress output)."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
+) -> None:
+    """Run a workflow pack end to end."""
+    workflow_dir = engine.resolve_workflow_dir(workflow)
+    if corpus_dir is not None and not corpus_dir.is_dir():
+        raise CliError(f"--corpus-dir {corpus_dir} is not a directory")
+    contract = load_contract(workflow_dir, policy=load_policy(policy))
+    inputs = build_inputs(contract, input_, inputs_file)
+    root = _runs_root(runs_root)
+    if run_id is None:
+        run_id = new_run_id()
+    elif not _RUN_ID_RE.match(run_id):
+        raise CliError(f"invalid --run-id {run_id!r}: use letters, digits, '.', '_' and '-'")
+    elif (root / run_id / "state.json").exists():
+        raise CliError(f"run {run_id!r} already exists under {root}; use `agent-forge resume {run_id}`")
+    # validate before a run directory is created, so a typo does not leave an empty run behind
+    validate_inputs(contract, inputs)
+    load_models_config(models).active_profile_name(profile)
+    _STATE["run_id"] = run_id
+    if not as_json:
+        err.print(f"[bold]{contract.name}[/] v{contract.version}  run {run_id}")
+    result = _execute(
+        lambda: engine.run_workflow(
+            workflow_dir, inputs, runs_root=root, run_id=run_id, models_path=models, policy_path=policy,
+            profile=profile, approved_tools=list(approve_tool or []), corpus_dir=corpus_dir,
+            force=set(force) if force else None, tool_budget=tool_budget,
+        ),
+        root / run_id / "trace.jsonl", progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
+
+
+@app.command()
+@_guard
+def resume(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run to continue."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    no_retry_blocked: bool = typer.Option(False, "--no-retry-blocked",
+                                          help="Do not give BLOCKED/EXHAUSTED nodes a fresh set of attempts."),
+    approve_tool: list[str] = typer.Option(None, "--approve-tool", metavar="NAME",
+                                           help="Approve a tool that was held for a human; repeatable."),
+    force: list[str] = typer.Option(None, "--force", metavar="NODE",
+                                    help="Run this node's worker and gates again even if it already passed."),
+    profile: str = typer.Option(None, "--profile", help="Model profile [default: the one the run started with]."),
+    models: Path = typer.Option(None, "--models", help="Path to models.yaml [default: as the run started]."),
+    policy: Path = typer.Option(None, "--policy", help="Path to policy.yaml [default: as the run started]."),
+    corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Read-only corpus [default: as the run started]."),
+    accept_pack_change: bool = typer.Option(
+        False, "--accept-pack-change",
+        help="Resume although the workflow pack changed since the run started; every node is evaluated again."),
+    max_resumes: int = typer.Option(None, "--max-resumes", min=0,
+                                    help="Allow this many retry resumes for this run instead of the contract's max_resumes."),
+    tool_budget: int = typer.Option(None, "--tool-budget", min=0,
+                                    help="Raise the run's cumulative tool-call budget to this number."),
+    as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
+) -> None:
+    """Resume a crashed, blocked or exhausted run from its on-disk state.
+
+    A crashed run continues where it stopped. BLOCKED/EXHAUSTED nodes get a fresh round of attempts
+    (at most the contract's max_resumes times per run); attempt history, cost and tool calls are
+    cumulative. The corpus, policy, models file and profile of the original run are reused."""
+    store = _open_run(run_id, runs_root)
+    _STATE["run_id"] = run_id
+    if corpus_dir is not None and not corpus_dir.is_dir():
+        raise CliError(f"--corpus-dir {corpus_dir} is not a directory")
+    state = store.load_state()
+    if state.get("status") in ("APPROVED", "REJECTED"):
+        raise CliError(f"run {run_id} already has a human decision ({state['status']}); start a new run instead")
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    if not as_json:
+        err.print(f"[bold]{state.get('workflow', '?')}[/]  resuming run {run_id} (was {state.get('status')})")
+    result = _execute(
+        lambda: engine.resume_run(
+            run_id, runs_root=store.run_dir.parent, retry_blocked=not no_retry_blocked,
+            approved_tools=list(approve_tool or []), force=set(force) if force else None,
+            models_path=models, policy_path=policy, profile=profile, corpus_dir=corpus_dir,
+            accept_pack_change=accept_pack_change, max_resumes=max_resumes, tool_budget=tool_budget,
+        ),
+        store.trace_path, progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
+
+
+def _finish(result: engine.RunResult, contract: Contract | None, as_json: bool) -> None:
+    if as_json:
+        _json_out(result.to_dict())
+    else:
+        _render_result(result, contract)
+    _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+# --------------------------------------------------------------------------- #
+# list / workflows
+# --------------------------------------------------------------------------- #
+
+
+@app.command("list")
+@_guard
+def list_(
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    limit: int = typer.Option(30, "--limit", "-n", help="Show at most this many runs (newest first)."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """List runs, most recently updated first."""
+    root = _runs_root(runs_root)
+    runs = engine.list_runs(root)[: max(limit, 0)]
+    if as_json:
+        _json_out(runs)
+        return
+    if not runs:
+        out.print(f"no runs under {root}", soft_wrap=True)
+        return
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("run id", no_wrap=True, overflow="fold")  # never shorten: the id is what you paste next
+    for col in ("workflow", "status", "cost usd", "updated"):
+        table.add_column(col)
+    for r in runs:
+        cost = r.get("cost_usd")
+        updated = str(r.get("updated_at") or "-")[:19].replace("T", " ")
+        table.add_row(r["run_id"], str(r.get("workflow") or "-"), _status_text(r.get("status")),
+                      f"{cost:.4f}" if isinstance(cost, (int, float)) else "-", updated)
+    out.print(table)
+
+
+def describe_pack(name: str, pack_dir: Path) -> dict[str, Any]:
+    """Machine-readable description of one pack (used by `workflows` and by the MCP server)."""
+    info: dict[str, Any] = {"name": name, "path": str(pack_dir)}
+    try:
+        contract = load_contract(pack_dir, strict=False)
+        info.update(
+            version=contract.version, description=contract.description.strip(),
+            inputs={k: {"type": v.type, "required": v.required and v.default is None, "default": v.default,
+                        "description": v.description} for k, v in contract.inputs.items()},
+            required_outputs=[{"name": o.name, "path": o.path, "description": o.description}
+                              for o in contract.required_outputs],
+            definition_of_done=list(contract.definition_of_done),
+            limits={"max_attempts": contract.max_attempts, "tool_budget": contract.tool_budget,
+                    "cost_cap_usd": contract.cost_cap_usd, "timeout_s": contract.timeout_s},
+            approval_required=contract.approval.required,
+            gates={e.value: [g.name for g in gs] for e, gs in contract.gates.items()},
+        )
+        spec = load_workflow(pack_dir)
+        info["nodes"] = [{"id": n.id, "kind": n.kind, "role": n.role, "depends_on": list(n.depends_on)}
+                         for n in spec.nodes]
+        info["final_node"] = spec.final_node or spec.nodes[-1].id
+    except (ContractError, OSError) as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def _graph_text(nodes: list[dict[str, Any]]) -> str:
+    parts = []
+    for n in nodes:
+        deps = n.get("depends_on") or []
+        parts.append(f"{' + '.join(deps)} -> {n['id']}" if deps else n["id"])
+    return ";  ".join(parts)
+
+
+def _mermaid(spec: WorkflowSpec, statuses: dict[str, str] | None = None) -> str:
+    async def _noop(_: dict[str, Any]) -> None:
+        return None
+
+    graph = Graph()
+    for n in spec.nodes:
+        graph.add(GraphNode(id=n.id, fn=_noop, depends_on=list(n.depends_on)))
+    return graph.to_mermaid(statuses)
+
+
+@app.command()
+@_guard
+def workflows(
+    workflows_dir: list[Path] = typer.Option(None, "--workflows-dir", help="Extra directory to search; repeatable."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """List discovered workflow packs: description, inputs and node graph."""
+    found = discover_workflows(list(workflows_dir or []))
+    packs = [describe_pack(name, path) for name, path in sorted(found.items())]
+    if as_json:
+        _json_out(packs)
+        return
+    if not packs:
+        out.print("no workflow packs found. Create one with `agent-forge init <name>`; packs are searched in "
+                  "the installed package, ./workflows and $AGENT_FORGE_WORKFLOWS.", soft_wrap=True)
+        return
+    for p in packs:
+        out.print(f"[bold]{p['name']}[/] v{p.get('version', '?')}   [dim]{p['path']}[/]", soft_wrap=True)
+        if p.get("error"):
+            out.print(f"  [red]invalid:[/] {escape(p['error'])}", soft_wrap=True)
+            continue
+        if p.get("description"):
+            out.print(f"  {escape(' '.join(p['description'].split()))}", soft_wrap=True)
+        for key, spec in (p.get("inputs") or {}).items():
+            need = "required" if spec["required"] else f"default {spec['default']!r}"
+            desc = f" - {spec['description']}" if spec["description"] else ""
+            out.print(f"  input  {key}: {spec['type']} ({escape(need)}){escape(desc)}", soft_wrap=True)
+        out.print(f"  graph  {escape(_graph_text(p.get('nodes') or []))}", soft_wrap=True)
+        flags = [f"max_attempts {p['limits']['max_attempts']}", f"tool_budget {p['limits']['tool_budget']}",
+                 f"cost cap ${p['limits']['cost_cap_usd']:g}"]
+        if p.get("approval_required"):
+            flags.append("human approval required")
+        out.print(f"  limits {', '.join(flags)}", soft_wrap=True)
+
+
+# --------------------------------------------------------------------------- #
+# inspect / approve / verify-trace
+# --------------------------------------------------------------------------- #
+
+
+def run_snapshot(store: RunStore) -> dict[str, Any]:
+    """Everything `inspect` shows, as plain data."""
+    state = store.load_state()
+    events = read_trace(store.trace_path)
+    trace_ok, trace_msg = store.verify_trace()
+    summary = state.get("node_summary") or {}
+    nodes: dict[str, dict[str, Any]] = {}
+    for nid in list(summary) + [n for n in state.get("nodes", {}) if n not in summary]:
+        rec = (state.get("nodes") or {}).get(nid) or {}
+        info = summary.get(nid) or {}
+        nodes[nid] = {
+            "status": info.get("status") or rec.get("loop_state") or rec.get("status") or "",
+            "graph_status": info.get("graph_status") or rec.get("graph_status") or "",
+            "reason": info.get("reason") or rec.get("reason") or "",
+            "attempts": rec.get("attempts") if isinstance(rec.get("attempts"), list) else [],
+            "attempt_count": len(rec["attempts"]) if isinstance(rec.get("attempts"), list) else info.get("attempts", 0),
+            "defects": info.get("defects") or rec.get("defects") or [],
+            "role": rec.get("role"), "escalated": rec.get("escalated"),
+        }
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    package = store.run_dir / "approval_package.md"
+    return {
+        "run_id": store.run_id, "status": state.get("status"), "reason": state.get("reason", ""),
+        "workflow": state.get("workflow"), "workflow_version": state.get("workflow_version"),
+        "workflow_dir": state.get("workflow_dir"), "run_dir": str(store.run_dir),
+        "created_at": state.get("created_at"), "finished_at": state.get("finished_at"),
+        "updated_at": state.get("updated_at"), "inputs": state.get("inputs") or {},
+        "budget": state.get("budget") or {}, "final_node": state.get("final_node"),
+        "nodes": nodes, "decision": state.get("decision"),
+        "approved_tools": state.get("approved_tools") or [],
+        "artifacts": [{"name": n, "path": str(p), "exists": e}
+                      for n, p, e in artifact_paths(contract, store.workspace)],
+        "approval_package": str(package) if package.is_file() else None,
+        "trace": {"ok": trace_ok, "message": trace_msg, **audit.summarize_trace(events).model_dump(mode="json")},
+    }
+
+
+@app.command()
+@_guard
+def inspect(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run to inspect."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    node: str = typer.Option(None, "--node", help="Show every attempt and defect of this node."),
+    trace: bool = typer.Option(False, "--trace", help="Dump trace events (filtered by --node if given)."),
+    mermaid: bool = typer.Option(False, "--mermaid", help="Print the node graph as Mermaid, coloured by status."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """Show a run's state, per-node attempts and defects, and its trace summary."""
+    store = _open_run(run_id, runs_root)
+    snap = run_snapshot(store)
+    if node and node not in snap["nodes"]:
+        raise CliError(f"run {run_id} has no node {node!r}; nodes: {', '.join(snap['nodes']) or '(none)'}")
+    events = read_trace(store.trace_path) if trace else []
+    if node:
+        events = [e for e in events if e.get("node_id") == node]
+    if mermaid:
+        spec = load_workflow(Path(snap["workflow_dir"]))
+        statuses = {k: v["graph_status"] for k, v in snap["nodes"].items() if v["graph_status"]}
+        text = _mermaid(spec, statuses)
+        if not as_json:
+            typer.echo(text)
+            return
+        snap["mermaid"] = text
+    if as_json:
+        if trace:
+            snap["events"] = events
+        _json_out(snap)
+        return
+
+    out.print(f"[bold]run[/] {snap['run_id']}   {_status_text(snap['status'])}")
+    out.print(f"workflow: {snap['workflow']} v{snap['workflow_version']}   [dim]{snap['workflow_dir']}[/]",
+              soft_wrap=True)
+    out.print(f"created: {snap['created_at']}   finished: {snap['finished_at'] or '-'}")
+    if snap["reason"]:
+        out.print(f"reason: {escape(snap['reason'])}", soft_wrap=True)
+    out.print(f"inputs: {escape(json.dumps(snap['inputs'], default=str))}", soft_wrap=True)
+    out.print(_budget_line(snap["budget"]))
+    if snap["decision"]:
+        d = snap["decision"]
+        out.print(f"decision: {d.get('decision')} by {escape(str(d.get('reviewer')))} at {d.get('timestamp')}"
+                  + (f" - {escape(str(d.get('note')))}" if d.get("note") else ""), soft_wrap=True)
+    out.print()
+    table_nodes = {k: {**v, "attempts": v["attempt_count"]} for k, v in snap["nodes"].items()}
+    out.print(_nodes_table(table_nodes))
+
+    if node:
+        _print_node_detail(node, snap["nodes"][node])
+    t = snap["trace"]
+    out.print()
+    integrity = "[green]intact[/]" if t["ok"] else "[bold red]BROKEN[/]"
+    out.print(f"trace: {t['events']} events, hash chain {integrity} ({escape(t['message'])})")
+    out.print(f"  llm calls {t['llm_calls']} ({t['llm_failures']} failed)   tokens {t['total_tokens']}   "
+              f"cost ${t['cost_usd']:.4f}   tool calls {t['tool_calls']} ({t['tool_failures']} failed)")
+    verdicts = ", ".join(f"{k} {v}" for k, v in sorted(t["gate_verdicts"].items())) or "none"
+    out.print(f"  gate verdicts: {verdicts}" + (f"   duration {t['duration_s']}s" if t.get("duration_s") else ""))
+    not_allowed = [g for g in t["gates"] if g["decision"] != "allow"]
+    for g in not_allowed:
+        out.print(f"  [red]gate {g['gate']}[/] ({g['event']}, node {g['node_id'] or '-'}): final verdict "
+                  f"{g['decision']} {escape(', '.join(g['defect_codes']))}", soft_wrap=True)
+    for art in snap["artifacts"]:
+        out.print(f"output {art['name']}: {art['path']}" + ("" if art["exists"] else "  [red](missing)[/]"),
+                  soft_wrap=True)
+    if snap["approval_package"]:
+        out.print(f"approval package: {snap['approval_package']}", soft_wrap=True)
+    if trace:
+        out.print()
+        for ev in events:
+            rest = {k: v for k, v in ev.items() if k not in ("seq", "ts", "kind", "prev", "run_id")}
+            out.print(f"{ev.get('seq'):>5} {ev.get('ts')} [bold]{ev.get('kind')}[/] "
+                      f"{escape(json.dumps(rest, default=str))}", soft_wrap=True)
+
+
+def _print_node_detail(node: str, info: dict[str, Any]) -> None:
+    out.print()
+    out.print(f"[bold]node {node}[/]  role {info.get('role') or '-'}"
+              + ("  (escalated)" if info.get("escalated") else ""))
+    for att in info.get("attempts") or []:
+        kept = "kept" if att.get("kept") else "discarded"
+        sha = f" checkpoint {str(att['checkpoint'])[:10]}" if att.get("checkpoint") else ""
+        out.print(f"  attempt {att.get('attempt')}: {att.get('decision')} ({kept}){sha}"
+                  f"  cost ${float(att.get('cost_usd') or 0):.4f}")
+        if att.get("error"):
+            out.print(f"    error: {escape(str(att['error']))}", soft_wrap=True)
+        for d in att.get("defects") or []:
+            _print_defect(d, indent="    ")
+    if info.get("defects"):
+        out.print("  [bold]unresolved defects[/]")
+        for d in info["defects"]:
+            _print_defect(d, indent="    ")
+
+
+def _print_defect(d: dict[str, Any], indent: str = "") -> None:
+    sev = d.get("severity", "error")
+    colour = "red" if sev == "error" else "yellow"
+    loc = f" @ {d['location']}" if d.get("location") else ""
+    out.print(f"{indent}[{colour}]{d.get('code')}[/]{escape(loc)}: {escape(str(d.get('message', '')))}",
+              soft_wrap=True)
+    if d.get("remediation_action"):
+        out.print(f"{indent}  fix: {escape(str(d['remediation_action']))}", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def approve(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run to decide on."),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who is making the decision (recorded in the audit trail)."),
+    reject: bool = typer.Option(False, "--reject", help="Record a rejection instead of an approval."),
+    note: str = typer.Option("", "--note", help="Free-text note stored with the decision."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    override: bool = typer.Option(
+        False, "--override",
+        help="Record the decision although the run is not AWAITING_APPROVAL but ACCEPTED, already has a "
+             "decision, or its package/workspace changed. The override is stored with the decision."),
+    as_json: bool = typer.Option(False, "--json", help="Print the decision record as JSON."),
+) -> None:
+    """Record the human decision on a run (approve, or --reject). Deliberately CLI-only.
+
+    Only a run that is AWAITING_APPROVAL can be decided on, and only while the audit trace, the
+    approval package and the workspace are exactly what the run produced. --override waives the
+    waivable checks (deciding on an ACCEPTED run, replacing an earlier decision, an edited package,
+    a changed workspace); what was waived is stored with the decision. Earlier decisions stay in
+    decision.json's history."""
+    store = _open_run(run_id, runs_root)
+    if not reviewer.strip():
+        raise CliError("--reviewer must not be empty")
+    decision = "rejected" if reject else "approved"
+    blockers = audit.decision_blockers(store, decision)
+    hard = [b for b in blockers if not b["overridable"]]
+    soft = [b for b in blockers if b["overridable"]]
+    if hard or (soft and not override):
+        lines = [f"refusing to record '{decision}' for run {run_id}:"]
+        lines += [f"  - {b['message']}" + ("" if b["overridable"] else "  (cannot be overridden)") for b in hard + soft]
+        if soft and not hard:
+            lines.append("  re-run with --override to record the decision anyway (the override is logged)")
+        raise CliError("\n".join(lines))
+    waived = [b["code"] for b in soft]
+    record = audit.record_decision(store, decision, reviewer.strip(), note, overrides=waived)
+    if as_json:
+        _json_out(record)
+        return
+    out.print(f"run {run_id}: {_status_text('REJECTED' if reject else 'APPROVED')} by {escape(reviewer.strip())}")
+    for b in soft:
+        out.print(f"[yellow]override:[/] {escape(b['message'])}", soft_wrap=True)
+    out.print(f"decision record: {store.run_dir / 'decision.json'}", soft_wrap=True)
+
+
+@app.command("verify-trace")
+@_guard
+def verify_trace_cmd(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run whose trace.jsonl to verify."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+) -> None:
+    """Re-check a run's trace: the hash chain (edited, removed or reordered events) and, against the
+    anchor in state.json, a cut-off tail. Exits 1 on any failure."""
+    store = _open_run(run_id, runs_root)
+    ok, message = store.verify_trace()
+    if ok:
+        out.print(f"[green]ok[/] {run_id}: {message}")
+        return
+    err.print(f"[bold red]FAILED[/] {run_id}: {escape(message)}")
+    _exit(EXIT_ERROR)
+
+
+# --------------------------------------------------------------------------- #
+# validate
+# --------------------------------------------------------------------------- #
+
+
+def validate_pack(
+    workflow: str | Path, *, models_path: Path | None = None, policy_path: Path | None = None,
+    profile: str | None = None,
+) -> tuple[list[str], list[str], Path | None]:
+    """Statically check a pack. Returns (errors, warnings, pack_dir). Never runs a worker or a model."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        pack = engine.resolve_workflow_dir(workflow)
+    except engine.EngineError as exc:
+        return [str(exc)], [], None
+
+    policy = contract = spec = cfg = None
+    try:
+        policy = load_policy(policy_path)
+    except ContractError as exc:
+        errors.append(f"policy: {exc}")
+    try:
+        contract = load_contract(pack, policy=policy)
+    except ContractError as exc:
+        errors.append(str(exc))
+    try:
+        spec = load_workflow(pack)
+    except ContractError as exc:
+        errors.append(str(exc))
+    try:
+        cfg = load_models_config(models_path)
+        active = cfg.active_profile_name(profile)
+    except ModelsConfigError as exc:
+        errors.append(f"models: {exc}")
+        cfg = None
+
+    if contract is not None:
+        for event, gates in contract.gates.items():
+            for g in gates:
+                where = f"contract.yaml gates.{event.value}.{g.name}"
+                if g.type == "builtin":
+                    name = g.target or g.name
+                    if name not in BUILTIN_GATES:
+                        errors.append(f"{where}: unknown builtin gate '{name}' (see `agent-forge gates`)")
+                elif g.type == "python":
+                    try:
+                        resolve_callable(g.target, pack)
+                    except ContractError as exc:
+                        errors.append(f"{where}: {exc}")
+                elif g.type == "command":
+                    try:
+                        program = shlex.split(g.target)[0]
+                    except (ValueError, IndexError):
+                        program = ""
+                    if program and not (shutil.which(program) or (pack / program).exists()):
+                        warnings.append(f"{where}: command '{program}' is not on PATH (the gate would fail closed)")
+        for o in contract.required_outputs:
+            if o.json_schema and not (pack / o.json_schema).is_file():
+                errors.append(f"contract.yaml required_outputs.{o.name}: json_schema file '{o.json_schema}' not found")
+        for tool in contract.allowed_tools:
+            if tool not in BUILTIN_TOOL_NAMES:
+                warnings.append(f"contract.yaml allowed_tools: '{tool}' is not a built-in tool "
+                                "(fine if you register it yourself)")
+        if not contract.gates.get(HookEvent.PRE_STOP):
+            msg = "contract.yaml: no PreStop gates - nothing deterministic decides when the work is done"
+            (warnings if contract.allow_ungated_nodes else errors).append(
+                msg + ("" if contract.allow_ungated_nodes else
+                       "; the runtime denies every ungated node (add a gate, or set allow_ungated_nodes: true)"))
+        if not contract.definition_of_done:
+            warnings.append("contract.yaml: definition_of_done is empty (it is shown to reviewers and MCP clients)")
+
+    if spec is not None:
+        if contract is not None and spec.name != contract.name:
+            warnings.append(f"workflow.yaml name '{spec.name}' differs from contract.yaml name '{contract.name}'")
+        for n in spec.nodes:
+            try:
+                fn = resolve_callable(n.worker, pack)
+                if not asyncio.iscoroutinefunction(fn):
+                    errors.append(f"workflow.yaml node '{n.id}': worker '{n.worker}' must be `async def`")
+            except ContractError as exc:
+                errors.append(f"workflow.yaml node '{n.id}': {exc}")
+            if n.output_schema:
+                try:
+                    engine._resolve_model(n.output_schema, pack)  # same resolution the engine uses
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"workflow.yaml node '{n.id}': output_schema '{n.output_schema}': {exc}")
+            if cfg is not None:
+                resolved, _ = cfg.resolve_role(n.role, profile)
+                if resolved != n.role:
+                    warnings.append(f"workflow.yaml node '{n.id}': role '{n.role}' is not defined in profile "
+                                    f"'{active}'; it falls back to '{resolved}'")
+        unscoped = [n.id for n in spec.nodes if n.kind == "bounded" and not n.artifacts]
+        if len(spec.nodes) > 1 and unscoped:
+            warnings.append(
+                f"workflow.yaml: bounded node(s) {', '.join(unscoped)} declare no `artifacts`; the engine then runs "
+                "the workflow's bounded nodes one at a time (declare artifacts to get parallel fan-out)")
+        if contract is not None:
+            node_ids = [n.id for n in spec.nodes]
+
+            def _hits(g: Any, node_id: str) -> bool:
+                if g.matcher in (None, "", "*"):
+                    return True
+                try:
+                    return re.search(g.matcher, node_id) is not None
+                except re.error:
+                    return True  # an invalid matcher fails closed at run time and is reported by load_contract
+
+            for event in (HookEvent.PRE_STOP, HookEvent.ON_ERROR):
+                for g in contract.gates.get(event, []):
+                    if not any(_hits(g, nid) for nid in node_ids):
+                        errors.append(
+                            f"contract.yaml gates.{event.value}.{g.name}: matcher {g.matcher!r} matches none of the "
+                            f"workflow's nodes ({', '.join(node_ids)}); the gate would never run")
+            prestop = contract.gates.get(HookEvent.PRE_STOP, [])
+            for n in spec.nodes:
+                matching = [g for g in prestop if _hits(g, n.id)]
+                if not matching:
+                    if prestop or contract.allow_ungated_nodes:
+                        msg = (f"workflow.yaml node '{n.id}': no PreStop gate matches it - nothing deterministic "
+                               "decides whether its work is done")
+                        (warnings if contract.allow_ungated_nodes else errors).append(
+                            msg + ("" if contract.allow_ungated_nodes else
+                                   "; the runtime denies it (fix a matcher, add a gate, or set allow_ungated_nodes: true)"))
+                elif n.kind == "bounded" and all(g.type == "builtin" for g in matching):
+                    warnings.append(
+                        f"workflow.yaml node '{n.id}': only built-in PreStop gates check it "
+                        f"({', '.join(g.name for g in matching)}); nothing pack-specific judges its content")
+            declared = {p for n in spec.nodes for p in n.artifacts.values()}
+            for o in contract.required_outputs:
+                if declared and o.path not in declared:
+                    warnings.append(f"contract.yaml required output '{o.name}' ({o.path}) is not declared as an "
+                                    "artifact of any node")
+
+    mock = pack / "mock.py"
+    if mock.is_file():
+        try:
+            resolve_callable("mock.py:responder", pack)
+        except ContractError as exc:
+            errors.append(f"mock.py: {exc}")
+    elif cfg is not None:
+        _, role_cfg = cfg.resolve_role("worker", profile)
+        if str(role_cfg.model).startswith("mock/"):
+            warnings.append("no mock.py: under the mock profile, model calls return schema stubs, which will "
+                            "rarely satisfy real gates")
+    return errors, warnings, pack
+
+
+@app.command()
+@_guard
+def validate(
+    workflow: str = typer.Argument(..., metavar="WORKFLOW", help="Workflow name or path to a pack."),
+    models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
+    policy: Path = typer.Option(None, "--policy", help="Path to policy.yaml."),
+    profile: str = typer.Option(None, "--profile", help="Model profile to check role routing against."),
+    strict: bool = typer.Option(False, "--strict", help="Treat warnings as errors."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """Statically check a pack: contract, workflow graph, every worker and gate target, model routing."""
+    errors, warnings, pack = validate_pack(workflow, models_path=models, policy_path=policy, profile=profile)
+    failed = bool(errors) or (strict and bool(warnings))
+    if as_json:
+        _json_out({"workflow": str(workflow), "path": str(pack) if pack else None, "ok": not failed,
+                   "errors": errors, "warnings": warnings})
+    else:
+        if pack:
+            out.print(f"[dim]{pack}[/]", soft_wrap=True)
+        for e in errors:
+            out.print(f"[bold red]error[/]   {escape(e)}", soft_wrap=True)
+        for w in warnings:
+            out.print(f"[yellow]warning[/] {escape(w)}", soft_wrap=True)
+        if failed:
+            out.print(f"[bold red]invalid[/]: {len(errors)} error(s), {len(warnings)} warning(s)")
+        else:
+            out.print("[green]valid[/]" + (f" ({len(warnings)} warning(s))" if warnings else ""))
+    if failed:
+        _exit(EXIT_ERROR)
+
+
+# --------------------------------------------------------------------------- #
+# models / gates / version
+# --------------------------------------------------------------------------- #
+
+
+def _mask_url(url: str | None) -> str | None:
+    """Hide credentials embedded in a URL (https://user:secret@host -> https://***@host)."""
+    if not url:
+        return url
+    return re.sub(r"(?<=://)[^/@\s]+@", "***@", url)
+
+
+def _key_status(model: str, api_key_env: str | None) -> tuple[str, str]:
+    """(variable name shown, 'set' | 'NOT SET' | 'n/a'). Never returns or prints a key value."""
+    vendor = model.split("/", 1)[0] if "/" in model else ""
+    if api_key_env:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
+            # not a variable name: possibly a pasted key. Never echo it.
+            return "(invalid: not a variable name; value hidden)", "INVALID"
+        return api_key_env, "set" if os.environ.get(api_key_env) else "NOT SET"
+    if vendor in ("mock", "ollama", "ollama_chat"):
+        return "-", "n/a"
+    default = VENDOR_KEY_ENV.get(vendor or "openai")
+    if not default:
+        return "(provider default)", "unknown"
+    return f"{default} (provider default)", "set" if os.environ.get(default) else "NOT SET"
+
+
+@app.command()
+@_guard
+def models(
+    models_path: Path = typer.Option(None, "--models", help="Path to models.yaml."),
+    profile: str = typer.Option(None, "--profile", help="Show this profile instead of the active one."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """Show the active model profile and role routing. Key values are never printed."""
+    cfg = load_models_config(models_path)
+    active = cfg.active_profile_name(profile)
+    rows = []
+    for role in cfg.profiles[active].roles:
+        _, rc = cfg.resolve_role(role, profile)
+        var, status = _key_status(rc.model, rc.api_key_env)
+        rows.append({"role": role, "model": rc.model, "temperature": rc.temperature, "max_tokens": rc.max_tokens,
+                     "api_base": _mask_url(rc.api_base), "api_key_env": var, "api_key": status,
+                     "fallbacks": [f if isinstance(f, str) else f.get("model", "?") for f in rc.fallbacks]})
+    needs_litellm = any(not r["model"].startswith("mock/") for r in rows)
+    has_litellm = importlib.util.find_spec("litellm") is not None
+    if as_json:
+        _json_out({"source": cfg.source_path, "active_profile": active, "roles": rows,
+                   "profiles": {k: v.description for k, v in cfg.profiles.items()},
+                   "litellm_installed": has_litellm})
+        return
+    out.print(f"models file: {cfg.source_path}", soft_wrap=True)
+    out.print(f"active profile: [bold]{active}[/]  {escape(cfg.profiles[active].description)}")
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    for col in ("role", "model", "temp", "max tokens", "api base", "key variable", "key", "fallbacks"):
+        table.add_column(col, overflow="fold")
+    for r in rows:
+        colour = {"set": "green", "NOT SET": "red"}.get(r["api_key"], "dim")
+        table.add_row(r["role"], r["model"], "-" if r["temperature"] is None else f"{r['temperature']:g}",
+                      str(r["max_tokens"] or "-"), r["api_base"] or "-", r["api_key_env"],
+                      f"[{colour}]{r['api_key']}[/]", ", ".join(r["fallbacks"]) or "-")
+    out.print(table)
+    if needs_litellm and not has_litellm:
+        out.print('[yellow]warning:[/] this profile calls real models but litellm is not installed: '
+                  'pip install "agent-forge\\[llm]"', soft_wrap=True)
+    others = [f"{k}{' - ' + v.description if v.description else ''}" for k, v in cfg.profiles.items() if k != active]
+    if others:
+        out.print("[dim]other profiles (select with --profile or $AGENT_FORGE_PROFILE):[/]")
+        for line in others:
+            out.print(f"  {escape(line)}", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def gates(as_json: bool = typer.Option(False, "--json", help="Print JSON.")) -> None:
+    """List the built-in deterministic gates."""
+    rows = []
+    for name in sorted(BUILTIN_GATES):
+        doc = (BUILTIN_GATES[name].__doc__ or "").strip().splitlines()
+        rows.append({"name": name, "summary": doc[0].strip() if doc else ""})
+    if as_json:
+        _json_out(rows)
+        return
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("gate")
+    table.add_column("what it checks", overflow="fold")
+    for r in rows:
+        table.add_row(r["name"], escape(r["summary"]))
+    out.print(table)
+    out.print("[dim]use in contract.yaml:  gates: {PreStop: [{name: x, type: builtin, target: <gate>, config: {...}}]}[/]",
+              soft_wrap=True)
+
+
+def _dist_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+
+@app.command()
+@_guard
+def version() -> None:
+    """Print versions of agent-forge and its optional extras."""
+    typer.echo(f"agent-forge {_pkg_version()}")
+    typer.echo(f"python      {sys.version.split()[0]}")
+    typer.echo(f"mcp         {_dist_version('mcp')}   (extra: agent-forge[mcp])")
+    typer.echo(f"litellm     {_dist_version('litellm')}   (extra: agent-forge[llm])")
+
+
+# --------------------------------------------------------------------------- #
+# init: scaffold a minimal, valid, runnable pack
+# --------------------------------------------------------------------------- #
+
+_SCAFFOLD: dict[str, str] = {
+    "contract.yaml": '''\
+# The contract is the boundary every runtime layer enforces. Nothing here is a prompt.
+name: __NAME__
+version: 0.1.0
+description: >
+  Write a short markdown note about a topic. A starter pack: replace the worker and the
+  gate with your own, keep the shape.
+
+inputs:
+  topic:
+    type: string
+    required: true
+    description: What the note is about.
+  audience:
+    type: string
+    required: false
+    default: a busy engineer
+    description: Who will read it.
+
+required_outputs:
+  - name: note
+    path: note.md
+    description: The finished note.
+
+# "<kind>:<glob>"  kinds: tool | write | read | network
+forbidden_actions:
+  - "tool:fetch_url"
+  - "network:*"
+allowed_tools: [read_file, write_file, list_dir]
+
+max_attempts: 3        # bounded repair loop: generate -> gates -> repair, at most 3 times
+max_resumes: 3         # how often `agent-forge resume` may grant a failed node fresh attempts
+tool_budget: 10        # tool calls per run (cumulative across resumes)
+cost_cap_usd: 0.25
+timeout_s: 120
+
+gates:
+  PreStop:             # run after every attempt; all must allow before the node is ACCEPTED
+    - name: outputs_exist
+      type: builtin
+      target: required_outputs_exist
+      config: {use_contract_outputs: true}
+    - name: no_placeholders
+      type: builtin
+      target: no_placeholder_text
+    - name: note_quality
+      type: python
+      target: evals/check.py:check
+      config: {path: note.md, min_words: 40, required_headings: ["## Summary", "## Next steps"]}
+
+definition_of_done:
+  - note.md exists in the workspace and contains no placeholder text
+  - the note has at least 40 words
+  - the note has a "## Summary" and a "## Next steps" section
+
+approval:
+  required: false      # true = the run ends AWAITING_APPROVAL until `agent-forge approve`
+''',
+    "workflow.yaml": '''\
+name: __NAME__
+nodes:
+  - id: write
+    worker: workers/work.py:run
+    kind: bounded            # bounded = repair loop + PreStop gates; script = one attempt, same gates, no repair
+    role: worker             # model role from models.yaml
+    artifacts: {note: note.md}
+final_node: write
+''',
+    "workers/work.py": '''\
+"""Worker for the `__NAME__` pack.
+
+A worker is `async def run(ctx: WorkerContext) -> dict | pydantic.BaseModel`. It may call the
+model (`ctx.llm`) and the sandboxed tools (`ctx.harness`), and nothing else. On a repair
+attempt `ctx.defects` holds the gates' work orders and `ctx.previous_output` the last output.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from agent_forge.runtime.types import WorkerContext
+
+NOTE_SCHEMA = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}, "body_markdown": {"type": "string"}},
+    "required": ["title", "body_markdown"],
+    "additionalProperties": False,
+}
+
+
+async def run(ctx: WorkerContext) -> dict[str, Any]:
+    inputs = ctx.inputs["inputs"]
+    user = (
+        f"TOPIC: {inputs['topic']}\\n"
+        f"AUDIENCE: {inputs.get('audience') or 'a general reader'}\\n"
+        "Write a short markdown note with a '## Summary' section and a '## Next steps' section."
+    )
+    if ctx.defects:  # the gates said no: fix exactly what they asked for
+        orders = "\\n".join(f"- {d.code} at {d.location}: {d.message} -> {d.remediation_action}" for d in ctx.defects)
+        user += f"\\n\\nDEFECTS TO FIX from the previous attempt:\\n{orders}"
+    response = await ctx.llm.complete(
+        ctx.role,
+        [{"role": "system", "content": "You write concise, concrete notes. Reply with JSON only."},
+         {"role": "user", "content": user}],
+        json_schema=NOTE_SCHEMA,
+        node_id=ctx.node_id,
+    )
+    note = response.parsed
+    text = f"# {note['title'].strip()}\\n\\n{note['body_markdown'].strip()}\\n"
+    written = await ctx.harness.call_tool(
+        "write_file", {"path": "note.md", "content": text}, node_id=ctx.node_id, attempt=ctx.attempt
+    )
+    if not written.ok:
+        raise RuntimeError(f"write_file failed: {written.error}")
+    return {"title": note["title"].strip(), "artifact": "note.md", "words": len(text.split())}
+''',
+    "evals/check.py": '''\
+"""Deterministic gate for the `__NAME__` pack: the definition of done, as code.
+
+A python gate is `def check(ctx: HookContext, config: dict) -> GateVerdict | dict`.
+It never calls a model. Each defect is a work order: a stable code, where, what, how to fix.
+This file is immutable during a run (contract.immutable_paths covers evals/**).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from agent_forge.runtime.types import Defect, GateVerdict, HookContext
+
+
+def check(ctx: HookContext, config: dict[str, Any]) -> GateVerdict:
+    rel = config.get("path", "note.md")
+    path = Path(ctx.workspace) / rel
+    if not path.is_file():
+        return GateVerdict.repair(reason="note missing", defects=[Defect(
+            code="NOTE_MISSING", location=rel, message=f"{rel} was not written",
+            remediation_action=f"Write the note to {rel} with the write_file tool.")])
+    text = path.read_text(encoding="utf-8")
+    defects: list[Defect] = []
+    words, min_words = len(text.split()), int(config.get("min_words", 40))
+    if words < min_words:
+        defects.append(Defect(
+            code="NOTE_TOO_SHORT", location=rel, message=f"the note has {words} words; at least {min_words} are required",
+            remediation_action=f"Expand the note to at least {min_words} words of concrete content."))
+    for heading in config.get("required_headings", []):
+        if heading.lower() not in text.lower():
+            defects.append(Defect(
+                code="SECTION_MISSING", location=rel, message=f"the section '{heading}' is missing",
+                remediation_action=f"Add a '{heading}' section."))
+    if defects:
+        return GateVerdict.repair(reason=f"{len(defects)} quality defect(s)", defects=defects)
+    return GateVerdict.allow(reason="note meets the definition of done")
+''',
+    "mock.py": '''\
+"""Offline stand-in model for the `__NAME__` pack.
+
+When the active model profile routes to `mock/...` models (the default), the engine calls
+`responder(model, messages, params)` instead of a real provider, so the pack runs with no API
+key, no network and no cost. It is deterministic on purpose: the first draft is deliberately
+too thin, so you can watch the gate reject it and the repair attempt fix it.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+def responder(model: str, messages: list[dict[str, Any]], params: dict[str, Any]) -> dict[str, Any]:
+    prompt = "\\n".join(str(m.get("content", "")) for m in messages)
+    match = re.search(r"^TOPIC: (.+)$", prompt, re.MULTILINE)
+    topic = match.group(1).strip() if match else "the topic"
+    if "DEFECTS TO FIX" not in prompt:
+        return {"title": f"Note on {topic}", "body_markdown": f"{topic} matters."}
+    return {
+        "title": f"Note on {topic}",
+        "body_markdown": (
+            "## Summary\\n\\n"
+            f"This note covers {topic}. It states what the subject is, why it matters to the reader, "
+            "and which constraints apply, in plain language that can be checked against the sources.\\n\\n"
+            "## Next steps\\n\\n"
+            "- Confirm the scope with the owner of the work.\\n"
+            "- Collect the evidence that supports each statement above.\\n"
+            "- Review the note with one person who was not involved in writing it.\\n"
+        ),
+    }
+''',
+    "tests/test_pack.py": '''\
+"""Regression test for the `__NAME__` pack: run it offline and assert what the gates decided.
+
+    pytest __DIR__/__NAME__/tests -q
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from agent_forge.engine import run_workflow
+
+PACK = Path(__file__).resolve().parents[1]
+
+
+def test_repairs_then_accepts(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_FORGE_PROFILE", "mock")
+    result = asyncio.run(run_workflow(PACK, {"topic": "release checklists"}, runs_root=tmp_path / "runs"))
+    assert result.status == "ACCEPTED", result.reason
+    assert result.nodes["write"]["attempts"] == 2  # thin first draft rejected, repair accepted
+    assert "## Next steps" in (result.run_dir / "workspace" / "note.md").read_text()
+''',
+    "README.md": '''\
+# __NAME__
+
+A minimal agent-forge workflow pack, scaffolded by `agent-forge init`.
+
+| File | Role |
+| --- | --- |
+| `contract.yaml` | inputs, required outputs, forbidden actions, budgets, gates, definition of done |
+| `workflow.yaml` | the node graph (one bounded node here) |
+| `workers/work.py` | the only code that talks to the model |
+| `evals/check.py` | the deterministic gate that decides whether the work is done |
+| `mock.py` | offline stand-in model so the pack runs with no API key |
+| `tests/test_pack.py` | regression test: runs the pack offline and asserts the verdict |
+
+```bash
+agent-forge validate __DIR__/__NAME__
+agent-forge run __DIR__/__NAME__ --input topic="release checklists"
+pytest __DIR__/__NAME__/tests -q
+```
+
+Offline, the first attempt is rejected by `note_quality` (`NOTE_TOO_SHORT`, `SECTION_MISSING`)
+and the second is accepted: that is the bounded repair loop working. To use a real model, set
+`AGENT_FORGE_PROFILE` (see `agent-forge models`) and export the provider's API key.
+''',
+}
+_PACK_NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+
+
+def scaffold_pack(name: str, parent: Path, *, force: bool = False) -> Path:
+    """Write a new pack to ``parent/name`` and return its path."""
+    if not _PACK_NAME_RE.match(name):
+        raise CliError(f"invalid pack name {name!r}: use lowercase letters, digits and underscores, "
+                       "starting with a letter (it becomes the MCP tool name run_<name>)")
+    target = Path(parent) / name
+    if target.exists() and any(target.iterdir()) and not force:
+        raise CliError(f"{target} already exists and is not empty (use --force to overwrite the scaffold files)")
+    shown = shlex.quote(Path(parent).as_posix().rstrip("/") or ".")
+    for rel, template in _SCAFFOLD.items():
+        path = target / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(template.replace("__NAME__", name).replace("__DIR__", shown), encoding="utf-8")
+    return target
+
+
+@app.command()
+@_guard
+def init(
+    name: str = typer.Argument(..., metavar="NAME", help="Pack name (lowercase, digits, underscores)."),
+    dir_: Path = typer.Option(Path("workflows"), "--dir", help="Parent directory for the new pack."),
+    force: bool = typer.Option(False, "--force", help="Overwrite scaffold files in an existing directory."),
+) -> None:
+    """Scaffold a minimal workflow pack that validates and runs offline out of the box."""
+    target = scaffold_pack(name, dir_, force=force)
+    out.print(f"created {target}", soft_wrap=True)
+    for rel in _SCAFFOLD:
+        out.print(f"  {rel}")
+    out.print("next:")
+    shown = shlex.quote(str(target))
+    out.print(f"  agent-forge validate {shown}", soft_wrap=True)
+    out.print(f'  agent-forge run {shown} --input topic="release checklists"', soft_wrap=True)
+
+
+def main() -> None:
+    """Console-script entry point."""
+    app()
+
+
+if __name__ == "__main__":
+    main()

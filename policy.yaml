@@ -1,0 +1,62 @@
+# agent-forge organisation-wide policy.
+#
+# A policy never loosens a workflow contract; it only adds restrictions on top of it.
+# Search order: explicit --policy path, $AGENT_FORGE_POLICY, ./policy.yaml, packaged default.
+# Unknown keys are rejected so a typo cannot silently disable a control.
+
+# Actions no workflow may take, whatever its contract says.
+# Grammar: "<kind>:<glob>"   kinds: tool | write | read | network   (fnmatch; "*" also crosses "/")
+forbidden_actions:
+  - "tool:shell"            # no arbitrary command execution: tools are narrow and typed
+  - "tool:bash"
+  - "tool:exec*"
+  - "tool:run_command"
+  - "write:../*"            # writes outside the workspace (the harness also blocks these structurally)
+  - "write:*/../*"
+  - "write:~*"
+  - "write:.git/*"          # the workspace repo holds the checkpoints; workers must not rewrite history
+  - "write:*.env"           # never materialise credential files
+  - "read:*.env"
+  - "read:*.pem"
+  - "read:*id_rsa*"
+
+# Hosts fetch_url may contact (globs, e.g. "*.wikipedia.org").
+# EMPTY LIST = NETWORK DISABLED. This is the default: add hosts deliberately.
+network_allowlist: []
+
+# Refuse loopback / private / link-local addresses even on an allowlisted host (SSRF guard).
+allow_private_network: false
+
+# Largest file a tool may write or read in one call (bytes).
+max_file_bytes: 1048576
+
+# Response-size cap and timeout for fetch_url.
+max_fetch_bytes: 1000000
+fetch_timeout_s: 15
+
+# Wall-clock limit for a single tool execution (seconds).
+tool_timeout_s: 60
+
+# Hard ceiling on any contract's cost_cap_usd. A contract asking for more is clamped to this.
+max_cost_cap_usd: 5.00
+
+# Tool-name globs that pause for explicit human approval before they execute
+# (in addition to each contract's approval.high_consequence_tools).
+require_approval_for:
+  - "send_*"
+  - "publish_*"
+  - "deploy_*"
+  - "delete_*"
+  - "pay_*"
+
+# Regexes scrubbed (replaced by [REDACTED]) from everything written to trace.jsonl.
+redact_patterns:
+  - '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'                                  # AWS access key id
+  - '\bsk-(?:ant-|proj-|or-)?[A-Za-z0-9_\-]{20,}'                    # Anthropic / OpenAI / OpenRouter keys
+  - '\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})'  # GitHub tokens
+  - '\bxox[abprs]-[A-Za-z0-9-]{10,}'                                 # Slack tokens
+  - '\bAIza[0-9A-Za-z_\-]{35}\b'                                     # Google API keys
+  - '\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'  # JWTs
+  - '(?i)\bBearer\s+[A-Za-z0-9._~+/\-]{16,}=*'                       # bearer tokens in headers
+  - '-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----'  # PEM private keys
+  - '(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b["'']?\s*[:=]\s*["'']?[A-Za-z0-9_\-/+]{16,}'  # key = value
