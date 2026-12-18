@@ -40,7 +40,7 @@ class Milestone(BaseModel):
 class Task(BaseModel):
     id: str
     title: str
-    kind: Literal["brief", "code", "deliverable", "research"]
+    kind: Literal["brief", "code", "deliverable", "research", "ideas"]
     objective: str
     milestone: str
     after: list[str] = Field(default_factory=list)
@@ -48,6 +48,9 @@ class Task(BaseModel):
     question: str = ""  # kind brief
     change: str = ""  # kind code
     questions: list[str] = Field(default_factory=list)  # kind research
+    focus: str = ""  # kind ideas
+    panel: list[dict[str, Any]] = Field(default_factory=list)  # kind deliverable: a round table of critics [{seat, lens}]
+    panel_rounds: int = 2
     criteria: list[dict[str, Any]] = Field(default_factory=list)  # kind deliverable
     audience: str = ""
 
@@ -74,6 +77,11 @@ Kinds of task:
   min_words {n}, max_words {n}, table {columns}, judged {}. At least one criterion per task must not be `judged`.
 - "brief": a question answered from the project's source documents, every statement tied to a quote. Needs `question`.
   Only if the project has sources.
+- "ideas": the R&D member proposes ideas the plan does not contain, a challenger argues against each, and the
+  proposals go to the owner, who may adopt one as a new requirement. Optional `focus`. Use it when the owner asks for
+  new ideas; give it criteria-free `objective` and place it after the work it should build on.
+- A deliverable may carry a round table: `panel`: up to 3 critics [{"seat": short-name, "lens": what this critic looks
+  for}] and `panel_rounds` (1 to 3). Use it for documents that matter most; each seat costs extra work.
 - "research": questions answered from outside sources on the web; each finding names its source and a second agent
   opens the source again. Needs `questions` (1 to 12). Only if the project allows web research. Put it before the
   documents that need its facts and list it in their `after`: they are shown its notes.

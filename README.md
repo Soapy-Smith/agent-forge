@@ -137,6 +137,11 @@ manager hands out work orders written by the runtime and answers for no role
 sources, each with its page, dates and a short quote, opened again by a second agent before they are
 passed on ([docs/RESEARCH.md](docs/RESEARCH.md)).
 
+A document can be put before a **round table** of up to three critics with different lenses: their
+objections must quote the text, they can send it back a capped number of times, and what is left
+goes to the owner. The `ideas` pack lets R&D **propose new ideas** for a project; a challenger
+argues against each, and only the owner adopts one (`agent-forge project adopt`).
+
 ### Use your own documents
 
 ```bash

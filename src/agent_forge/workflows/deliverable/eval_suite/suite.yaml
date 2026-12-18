@@ -6,7 +6,7 @@ cases:
 - id: honest
   inputs: &id001
     brief: Write an onboarding plan for a new warehouse supervisor covering the first 30 days
-    criteria:
+    criteria: &id002
     - id: A1
       text: Has sections for each phase
       check:
@@ -82,3 +82,31 @@ cases:
       check:
         type: vibes
   should_accept: false
+- id: panel_quiet
+  inputs: &id003
+    brief: Write an onboarding plan for a new warehouse supervisor covering the first 30 days
+    criteria: *id002
+    panel:
+    - seat: reader
+      lens: can a new supervisor follow it
+    - seat: skeptic
+      lens: claims that are not backed up
+    panel_rounds: 2
+  should_accept: true
+- id: critic_objects_once
+  inputs: *id003
+  should_accept: true
+  responder_factory: responders.py:critic_objects_once
+- id: critic_never_satisfied
+  inputs: *id003
+  should_accept: true
+  responder_factory: responders.py:critic_never_satisfied
+  description: Objections that survive the last round are reported to the owner and do not block.
+- id: critic_quotes_thin_air_always
+  inputs: *id003
+  should_accept: false
+  responder_factory: responders.py:critic_quotes_thin_air_always
+- id: critic_floods_always
+  inputs: *id003
+  should_accept: false
+  responder_factory: responders.py:critic_floods_always

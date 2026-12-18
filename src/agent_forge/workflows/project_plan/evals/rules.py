@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-KINDS = ("brief", "code", "deliverable", "research")
+KINDS = ("brief", "code", "deliverable", "research", "ideas")
 WORKFLOW = {"brief": "verified_brief", "code": "code_change", "deliverable": "deliverable"}
 _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 OPEN, CLOSE = "<<<TASK_JSON", "TASK_JSON>>>"
@@ -132,7 +132,12 @@ def problems(plan: Any, inputs: dict[str, Any]) -> list[tuple[str, str, str, str
             if not isinstance(qs, list) or not qs or len(qs) > 12 or any(not isinstance(q, str) or len(q.split()) < 3 for q in qs):
                 add("TASK_NOT_CHECKABLE", where, "a research task needs `questions`: 1 to 12 questions, each a full question",
                     "List the questions the research must answer; each gets a sourced finding or a recorded gap.")
+        elif kind == "ideas":
+            pass  # R&D proposals: the ideas workflow checks them, and nothing is adopted without the owner
         else:
+            if D.panel_problems(t):
+                add("TASK_NOT_CHECKABLE", where, "its round table cannot be used: " + "; ".join(D.panel_problems(t)[:2]),
+                    "Give `panel` as at most 3 seats [{seat, lens}], or leave it out.")
             bad = D.criteria_problems(t.get("criteria"))
             if bad:
                 add("TASK_NOT_CHECKABLE", where, "its acceptance criteria cannot be used: " + "; ".join(bad[:3]),
@@ -163,7 +168,7 @@ def problems(plan: Any, inputs: dict[str, Any]) -> list[tuple[str, str, str, str
 
 def task_hash(task: dict[str, Any], requirements: dict[str, str]) -> str:
     """Identity of a task's work: its specification plus the text of the requirements it serves."""
-    spec = {k: task.get(k) for k in ("kind", "objective", "question", "change", "criteria", "after", "audience", "questions")}
+    spec = {k: task.get(k) for k in ("kind", "objective", "question", "change", "criteria", "after", "audience", "questions", "focus", "panel", "panel_rounds")}
     spec["requirements"] = [requirements.get(str(r), "") for r in task.get("satisfies") or []]
     return hashlib.sha256(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
@@ -177,6 +182,7 @@ def render(plan: dict[str, Any], inputs: dict[str, Any]) -> str:
     md += ["", "## Tasks", "", "| task | milestone | kind | title | after | serves | done is decided by |", "| --- | --- | --- | --- | --- | --- | --- |"]
     for t in plan.get("tasks") or []:
         done = {"brief": f"verified_brief gates on: {cell(t.get('question'))}", "code": f"the repository's tests after: {cell(t.get('change'))}",
+                "ideas": "the ideas gates (complete, traced, testable, not already planned); a challenger argues against each; the owner decides",
                 "research": f"{len(t.get('questions') or [])} question(s): a sourced finding or a gap for each, sources opened again by a second agent",
                 "deliverable": "; ".join(f"{c.get('id')} ({(c.get('check') or {}).get('type')})" for c in t.get("criteria") or [])}.get(t.get("kind"), "?")
         md.append(f"| {t.get('id')} | {t.get('milestone')} | {t.get('kind')} | {cell(t.get('title'))} | {', '.join(t.get('after') or []) or '-'} | "

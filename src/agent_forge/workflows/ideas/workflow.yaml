@@ -1,0 +1,37 @@
+name: ideas
+final_node: package
+nodes:
+  - id: ideate
+    worker: workers/steps.py:ideate
+    kind: bounded
+    role: worker
+    output_schema: workers/steps.py:Ideas
+    artifacts: {ideas: ideas.json}
+    brief:
+      objective: Propose ideas that would serve the project's goal and that the project does not already contain.
+      deliverable: A few ideas, each specific enough that the owner could say yes or no and someone could test it cheaply.
+      done_when:
+        - Each idea says how it differs from what is planned and names the closest thing that already exists.
+        - Each idea has a first test and says what result would count as success.
+      out_of_scope:
+        - Restating planned work in new words, and ideas nobody could test.
+        - Adopting an idea. The owner decides.
+  - id: challenge
+    worker: workers/steps.py:challenge
+    kind: review
+    reviews: [ideate]
+    depends_on: [ideate]
+    role: verifier
+    input_keys: [goal, requirements, existing]
+    max_review_rounds: 2
+    artifacts: {challenge: challenge.json}
+    brief:
+      objective: Make the strongest honest case against each idea.
+      deliverable: One verdict per idea (keep, revise or drop) with the strongest objection in your own words.
+      out_of_scope:
+        - Proposing your own ideas and rewriting the ideas you were given.
+  - id: package
+    worker: workers/steps.py:package
+    depends_on: [ideate, challenge]
+    kind: script
+    artifacts: {proposals: proposals.md, data: proposals.json}

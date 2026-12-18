@@ -1,0 +1,56 @@
+# ideas - R&D proposals for a project: new ideas, each traced, testable and argued against.
+name: ideas
+version: 0.1.0
+description: >
+  The R&D worker proposes ideas the project does not already contain. Each idea says what it is,
+  which requirement it serves (or that it widens the project), how it differs from what is already
+  planned, the closest thing that already exists, the cheapest way to test it and what a good result
+  would look like. Code checks that each idea is complete, traced, distinct from the others and not
+  already planned. A challenger, given only the ideas, argues the strongest case against each and
+  can send an idea back once; after that its objection travels with the proposal. Nothing is adopted
+  here: the proposals go to the project's owner. The gates cannot tell whether an idea is good or
+  really new; they make sure it is specific enough to be judged.
+
+inputs:
+  goal:         {type: string,  required: true, description: What the project must achieve.}
+  requirements: {type: array,   required: false, default: [], description: "Requirement texts, each starting with its id (\"R1: ...\")."}
+  existing:     {type: array,   required: false, default: [], description: What the project already plans or does (task titles and objectives). Ideas must differ from these.}
+  context:      {type: array,   required: false, default: [], description: Paths of earlier work (research notes, documents) shown to the R&D worker as data.}
+  focus:        {type: string,  required: false, default: "", description: Where to look for ideas, if the owner wants to steer.}
+  max_ideas:    {type: integer, required: false, default: 5, description: Upper limit on ideas (1 to 8).}
+
+required_outputs:
+  - {name: proposals, path: proposals.md,   description: The ideas for the owner, each with the challenger's strongest objection.}
+  - {name: data,      path: proposals.json, description: The same as data.}
+
+allowed_tools: [write_file, read_file]
+forbidden_actions: ["tool:fetch_url", "network:*"]
+
+max_attempts: 3
+tool_budget: 24
+cost_cap_usd: 2.00
+timeout_s: 900
+
+immutable_paths: [contract.yaml, workflow.yaml, "evals/**", "workers/**", mock.py]
+
+gates:
+  PreToolUse:
+    - {name: no_secrets_in_writes, type: builtin, target: no_secrets, matcher: "^write_file$"}
+  PreStop:
+    - {name: verify_ideas,     type: python, target: "evals/verify.py:ideate",    matcher: "^ideate$"}
+    - {name: verify_challenge, type: python, target: "evals/verify.py:challenge", matcher: "^challenge$"}
+    - {name: verify_package,   type: python, target: "evals/verify.py:packaged",  matcher: "^package$"}
+    - {name: outputs_exist, type: builtin, target: required_outputs_exist, matcher: "^package$", config: {use_contract_outputs: true}}
+
+definition_of_done:
+  - "The run was given a goal (INPUT_INVALID)."
+  - "Every idea is complete: what, why, how it differs, the closest existing thing, a first test and what success looks like (IDEA_INCOMPLETE, PRIOR_ART_MISSING, UNTESTABLE)."
+  - "Every idea serves a known requirement or says that it widens the project (NOT_TRACED)."
+  - "No two ideas are the same idea, and none repeats what the project already plans (DUPLICATE_IDEA, ALREADY_PLANNED)."
+  - "A challenger argued against every idea in its own words (CHALLENGE_INCOMPLETE, CHALLENGE_UNKNOWN, CHALLENGE_NOT_GROUNDED)."
+  - "An idea the challenger sent back was changed or withdrawn (CHALLENGE_UNRESOLVED)."
+  - "proposals.md lists exactly the accepted ideas, each with its objection (REPORT_INVALID)."
+
+approval:
+  required: false
+  high_consequence_tools: []

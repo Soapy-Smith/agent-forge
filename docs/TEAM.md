@@ -154,3 +154,33 @@ it, the trace will not show it. Separate agents are the same underlying model un
 starts them on different models; they do not share each other's reasoning, they may share blind spots.
 
 The same options exist on `factory run`, `project plan` and `project run`.
+
+## The round table
+
+A document task can be read by up to three critics before it is accepted, each through its own lens:
+
+```bash
+agent-forge run deliverable --host --separate-agents --manager lead \
+    -i brief="..." -i 'criteria=[...]' \
+    -i 'panel=[{"seat":"reader","lens":"can a newcomer follow it"},{"seat":"skeptic","lens":"claims that are not backed up"}]' \
+    -i panel_rounds=2
+```
+
+* The seats look at the accepted draft in parallel. Each returns objections; every objection must
+  **quote the passage** it is about (`OBJECTION_NOT_GROUNDED` otherwise), and a seat may mark at most
+  three as must-fix per look (`TOO_MANY_MUST_FIX`).
+* While rounds remain, a must-fix sends the draft back once, with the objections of all seats
+  together. The reworked draft goes through the deterministic checks again, and a passage that was
+  objected to has to have changed (`REVIEW_FINDING_UNRESOLVED`): that is decided by code, not by
+  whether the critics are now content.
+* From the second look on, each seat is shown what every seat said before. That is the dialogue.
+* After `panel_rounds` (1 to 3, default 2) nothing is sent back any more. Objections still standing
+  are listed in `acceptance.md` under "Objections left for the owner". They do not block.
+* `acceptance.md` shows, per seat and look, how many objections were raised and whether the draft
+  was sent back, so a reader can see whether the rounds converged.
+
+Why it is bounded: critics that agree with each other have proved nothing, a critic that never
+agrees would stop all work, and each extra round can make a document worse as well as better. The
+table improves the text against stated concerns; it does not make it true.
+
+In a project plan a deliverable task may carry `panel` and `panel_rounds`.

@@ -637,7 +637,9 @@ async def _run(
                         worker, node=node, contract=contract, inputs=node_inputs, llm=llm, harness=node_harness,
                         gates=gates, store=store, budget=budget, tracer=tracer, workflow_dir=workflow_dir,
                         scope_to_artifacts=multi and bool(node.artifacts), version=version,
-                        context_extra={"brief": brief},
+                        context_extra={"brief": brief,
+                                       # which look this is for a reviewer: 1 on the first pass, 2 after one rework, ...
+                                       "review_round": int((store.get_node(node.id) or {}).get("review_rounds") or 0) + 1},
                     )
                 finally:
                     if serial_lock:

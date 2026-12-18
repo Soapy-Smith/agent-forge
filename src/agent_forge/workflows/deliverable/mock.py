@@ -73,4 +73,6 @@ def responder(model: str, messages: list[dict[str, Any]], params: dict[str, Any]
         first = next((line.strip() for line in str(task.get("document")).splitlines() if line.strip() and not line.startswith(("#", "|"))), "")
         return {"verdicts": [{"criterion_id": c["id"], "verdict": "met", "evidence": first, "reason": "the stand-in cannot judge"}
                              for c in task.get("criteria") or []]}
+    if task.get("task") == "critique":
+        return {"objections": [], "strengths": ["the stand-in cannot judge a document and raises no objection"]}
     return f"mock response (unknown task {task.get('task')!r})"

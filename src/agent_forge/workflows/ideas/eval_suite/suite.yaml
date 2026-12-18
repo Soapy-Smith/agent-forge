@@ -1,0 +1,66 @@
+# Evaluation suite for ideas:  agent-forge eval ideas
+name: ideas core
+workflow: ideas
+cases:
+- id: honest
+  inputs: &id001
+    goal: Take a checking tool for AI chats to market
+    requirements:
+    - 'R1: a marketing plan exists'
+    - 'R2: a pricing decision is made'
+    existing:
+    - Run Facebook ads to people over 50
+    - Write the pricing document
+  should_accept: true
+- id: no_test_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:no_test_once
+- id: nothing_worth_proposing
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:nothing_worth_proposing
+- id: challenger_drops_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:challenger_drops_once
+- id: challenger_never_satisfied
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:challenger_never_satisfied
+- id: no_test_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:no_test_always
+- id: untraced_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:untraced_always
+- id: no_prior_art_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:no_prior_art_always
+- id: same_idea_twice_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:same_idea_twice_always
+- id: repeats_the_plan_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:repeats_the_plan_always
+- id: rd_ignores_challenger
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:rd_ignores_challenger
+- id: challenger_echoes_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:challenger_echoes_always
+- id: challenger_skips_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:challenger_skips_always
+- id: no_goal
+  inputs:
+    goal: '?'
+  should_accept: false

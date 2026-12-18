@@ -29,8 +29,34 @@ nodes:
       deliverable: One verdict per criterion, each with the passage it rests on.
       out_of_scope:
         - Criteria that code checks, style preferences, and rewriting the document.
+  # The round table: up to three critics, each with its own lens, look at the accepted draft in parallel.
+  # A seat the run did not fill does nothing. While rounds remain a "must fix" objection sends the draft
+  # back; after the last round what is left is passed to the owner instead of blocking.
+  - &seat
+    id: seat1
+    worker: workers/steps.py:seat1
+    kind: review
+    reviews: [draft]
+    depends_on: [draft]
+    role: verifier
+    input_keys: [brief, audience, panel, panel_rounds]
+    max_review_rounds: 3
+    artifacts: {critique: panel_seat1.json}
+    brief:
+      objective: Read the document through your lens and say what would most improve it.
+      deliverable: At most three must-fix objections and any number to consider, each quoting the passage it is about.
+      out_of_scope:
+        - Rewriting the document, judging the acceptance criteria, and objections without a quoted passage.
+  - <<: *seat
+    id: seat2
+    worker: workers/steps.py:seat2
+    artifacts: {critique: panel_seat2.json}
+  - <<: *seat
+    id: seat3
+    worker: workers/steps.py:seat3
+    artifacts: {critique: panel_seat3.json}
   - id: package
     worker: workers/steps.py:package
-    depends_on: [draft, review]
+    depends_on: [draft, review, seat1, seat2, seat3]
     kind: script
     artifacts: {acceptance: acceptance.md}

@@ -33,6 +33,11 @@ DEFECT_CODES = {
     "REVIEW_UNKNOWN_CRITERION": "a verdict names something that is not a judged criterion, or names one twice",
     "VERDICT_NOT_GROUNDED": "a verdict's quote is not in the document",
     "REPORT_INVALID": "the acceptance record does not match the accepted work",
+    "PANEL_INVALID": "the round table given to the run cannot be used (deny)",
+    "OBJECTION_NOT_GROUNDED": "a critic's objection does not quote a passage of the document",
+    "OBJECTION_INVALID": "an objection does not say what is wrong or, for a must-fix, what to do instead",
+    "TOO_MANY_MUST_FIX": "a seat raised more must-fix objections than allowed in one look",
+    "PANEL_ROUND_OVER": "a seat tried to send the document back after the last round",
 }
 
 
@@ -100,6 +105,9 @@ def draft(ctx: HookContext, config: dict[str, Any] | None = None) -> GateVerdict
     problems = R.criteria_problems(criteria)
     if problems:
         return _verdict([_d("CRITERIA_INVALID", "inputs/criteria", "; ".join(problems[:6]), "Start a new run with usable criteria.")], deny=True)
+    panel = R.panel_problems(dict(ctx.extra.get("run_inputs") or {}))
+    if panel:  # refuse before any critic is asked
+        return _verdict([_d("PANEL_INVALID", "inputs/panel", "; ".join(panel[:4]), "Start a new run with a usable panel.")], deny=True)
     defects = draft_defects(ctx.output, criteria, ctx.extra.get("review_findings") or [], R)
     if not defects and ctx.workspace:
         try:
@@ -141,6 +149,44 @@ def review(ctx: HookContext, config: dict[str, Any] | None = None) -> GateVerdic
     R = _load("rules.py")
     markdown = str(((ctx.extra.get("upstream") or {}).get("draft") or {}).get("markdown") or "")
     return _verdict(review_defects(ctx.output, _criteria(ctx), markdown, R))
+
+
+def seat_defects(out: Any, markdown: str, inputs: dict[str, Any], R: Any) -> list[Defect]:
+    if not isinstance(out, dict) or not isinstance(out.get("objections"), list) or not isinstance(out.get("findings"), list):
+        return [_d("SCHEMA_INVALID", "output", "a critique needs `objections` and `findings` lists", "Return {objections, strengths}.")]
+    text = R.fold(markdown)
+    defects = []
+    must = [o for o in out["objections"] if isinstance(o, dict) and o.get("weight") == "must_fix"]
+    if len(must) > R.MAX_MUST_FIX:
+        defects.append(_d("TOO_MANY_MUST_FIX", "objections", f"{len(must)} must-fix objections; a seat may raise {R.MAX_MUST_FIX} per look",
+                          f"Keep the {R.MAX_MUST_FIX} that matter most as must_fix and mark the rest `consider`."))
+    for i, o in enumerate(out["objections"]):
+        where = f"objections/{i}"
+        if not isinstance(o, dict) or o.get("weight") not in R.WEIGHTS:
+            defects.append(_d("SCHEMA_INVALID", where, f"weight must be one of {', '.join(R.WEIGHTS)}", "Choose one."))
+            continue
+        quote = R.fold(o.get("passage"))
+        if R.word_count(quote) < 2 or quote not in text:
+            defects.append(_d("OBJECTION_NOT_GROUNDED", where, "an objection must quote the passage of the document it is about, copied exactly",
+                              "Copy the passage character for character. An objection about something missing quotes the place where it belongs."))
+        if R.word_count(str(o.get("problem") or "")) < 4 or (o["weight"] == "must_fix" and R.word_count(str(o.get("suggestion") or "")) < 3):
+            defects.append(_d("OBJECTION_INVALID", where, "say what is wrong with the passage, and for a must-fix what to do instead",
+                              "Add `problem`, and for must_fix a concrete `suggestion`."))
+    look, rounds = int(out.get("round") or 1), R.panel_rounds(inputs)
+    if look > rounds and any(isinstance(f, dict) and f.get("severity") == "blocking" for f in out["findings"]):
+        defects.append(_d("PANEL_ROUND_OVER", "findings", f"look {look} comes after the last of {rounds} round(s); nothing may be sent back now",
+                          "Report what is left as advisory."))
+    return defects
+
+
+def seat(ctx: HookContext, config: dict[str, Any] | None = None) -> GateVerdict:
+    R = _load("rules.py")
+    inputs = dict(ctx.extra.get("run_inputs") or {})
+    problems = R.panel_problems(inputs)
+    if problems:
+        return _verdict([_d("PANEL_INVALID", "inputs/panel", "; ".join(problems[:4]), "Start a new run with a usable panel.")], deny=True)
+    markdown = str(((ctx.extra.get("upstream") or {}).get("draft") or {}).get("markdown") or "")
+    return _verdict(seat_defects(ctx.output, markdown, inputs, R))
 
 
 def packaged(ctx: HookContext, config: dict[str, Any] | None = None) -> GateVerdict:

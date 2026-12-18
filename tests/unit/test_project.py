@@ -123,7 +123,7 @@ async def test_a_deliverable_run_records_how_each_criterion_was_checked(tmp_path
 
 
 async def test_bundled_suites(tmp_path):
-    for name, cases, repaired in (("deliverable", 10, 3), ("project_plan", 8, 1)):
+    for name, cases, repaired in (("deliverable", 15, 5), ("project_plan", 8, 1), ("research", 17, 3), ("ideas", 14, 3)):
         s = (await evalsuite.run_suite(evalsuite.find_suite(name), out_dir=tmp_path / name))["summary"]
         assert s["ran"] == s["correct"] == cases and s["false_accepts"] == 0 and s["false_rejects"] == 0, name
         assert s["repaired_then_accepted"] == repaired
@@ -444,3 +444,54 @@ def test_a_research_task_needs_web_research_and_questions_and_feeds_later_docume
     assert job["workflow"] == "research" and job["inputs"]["questions"] == plan["tasks"][0]["questions"]
     doc = P._job_spec(plan["tasks"][1], cfg, project, kinds)
     assert doc["inputs"]["context"][0].endswith("runs/T1/workspace/notes.md")
+
+
+def test_rd_proposals_are_only_adopted_by_a_named_person_and_then_need_a_new_plan(tmp_path: Path, monkeypatch) -> None:
+    """ideas task -> proposals listed -> adopt adds a requirement and the project asks for a new plan; decline stays on record."""
+    root = tmp_path / "p"
+    P.init_project(root, name="p", goal="Bring the checking tool to its first customers", requirements=["a launch summary exists", "pricing is decided"])
+    crit = [{"id": "A", "text": "has a summary", "check": {"type": "sections", "headings": ["Summary"]}}]
+    plan = {"summary": "s", "milestones": [{"id": "M1", "title": "m", "exit": "done"}], "risks": [], "out_of_scope": [],
+            "tasks": [{"id": "T1", "title": "Launch summary", "kind": "deliverable", "objective": "Write the launch summary", "milestone": "M1",
+                       "satisfies": ["R1", "R2"], "criteria": crit, "panel": [{"seat": "reader", "lens": "can a newcomer follow it"}]},
+                      {"id": "T2", "title": "New directions", "kind": "ideas", "objective": "Propose what the plan misses", "milestone": "M1",
+                       "satisfies": ["R1"], "after": ["T1"]}]}
+    project = P.Project(root)
+    assert project.plan_inputs() and not P._plan_rules().problems(plan, project.plan_inputs())
+    bad = copy.deepcopy(plan)
+    bad["tasks"][0]["panel"] = [{"seat": "two words", "lens": "x"}]
+    assert "TASK_NOT_CHECKABLE" in {d[0] for d in P._plan_rules().problems(bad, project.plan_inputs())}
+    cfg, kinds, tasks = project.config(), {"T1": "deliverable", "T2": "ideas"}, {t["id"]: t for t in plan["tasks"]}
+    doc = P._job_spec(tasks["T1"], cfg, project, kinds, tasks)
+    assert doc["inputs"]["panel"] == plan["tasks"][0]["panel"] and doc["inputs"]["panel_rounds"] == 2
+    job = P._job_spec(tasks["T2"], cfg, project, kinds, tasks)
+    assert job["workflow"] == "ideas" and job["inputs"]["existing"] == ["Launch summary: Write the launch summary"]
+    assert job["inputs"]["requirements"][0].startswith("R1: ") and job["inputs"]["context"][0].endswith("T1/workspace/deliverable.md")
+
+    # stand in for an approved plan and an accepted ideas run
+    run = root / "line" / "runs" / "T2"
+    (run / "workspace").mkdir(parents=True)
+    (run / "state.json").write_text(json.dumps({"status": "ACCEPTED"}))
+    (run / "workspace" / "proposals.json").write_text(json.dumps({"proposals": [
+        {"id": "I1", "title": "Library afternoons", "idea": "Host a monthly session at a library.", "cost": "small",
+         "challenger_verdict": "keep", "strongest_objection": "Turnout may be tiny."},
+        {"id": "I2", "title": "Printed guide by post", "idea": "Mail a large-type guide.", "cost": "small",
+         "challenger_verdict": "drop", "strongest_objection": "Postage eats the margin."}]}))
+    monkeypatch.setattr(P.Project, "approved_plan", lambda self: ("plan-1", plan))
+    if True:
+        assert [p["key"] for p in P.proposals(root)] == ["T2/I1", "T2/I2"]
+        with pytest.raises(P.ProjectError, match="name of the person"):
+            P.decide_proposal(root, "T2/I1", "adopted", " ")
+        with pytest.raises(P.ProjectError, match="no proposal"):
+            P.decide_proposal(root, "T2/I9", "adopted", "Dana")
+        got = P.decide_proposal(root, "T2/I1", "adopted", "Dana")
+        assert got["requirement"] == "R3"
+        assert P.Project(root).config().requirements[-1].text.startswith("Library afternoons: Host a monthly")
+        with pytest.raises(P.ProjectError, match="already adopted"):
+            P.decide_proposal(root, "T2/I1", "declined", "Dana")
+        P.decide_proposal(root, "T2/I2", "declined", "Dana", "too costly")
+        rows = {p["key"]: p["decision"] for p in P.proposals(root)}
+        assert rows["T2/I1"]["decision"] == "adopted" and rows["T2/I2"]["note"] == "too costly"
+        # the approved plan does not cover R3: nothing runs on it until a person approves a new plan
+        assert "REQUIREMENT_UNCOVERED" in {d[0] for d in P._plan_rules().problems(plan, P.Project(root).plan_inputs())}
+        assert P.Project(root).load()["changes"][-1]["because"] == "adopted R&D proposal T2/I1"

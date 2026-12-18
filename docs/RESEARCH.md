@@ -32,3 +32,40 @@ The runtime has no web access; the answering agents do. So:
   the notes "STAND-IN DATA". That exercises the gates; it is not research.
 
 Quotes are limited to 14 words on purpose: enough to find the place on the page, never a passage.
+
+# Ideas: R&D proposes, the owner decides
+
+`ideas` asks the R&D member for ideas the project does not already contain.
+
+```bash
+agent-forge run ideas --host --separate-agents --manager lead \
+    -i goal="..." -i 'requirements=["R1: ...","R2: ..."]' -i 'existing=["what is already planned", "..."]' \
+    -i focus="where to look" -i 'context=["notes.md"]'
+```
+
+| step | who | what |
+| --- | --- | --- |
+| ideate | R&D (may use web tools to look for what exists) | ideas, each with: what, why, the requirement it serves or `widens_scope`, how it differs from the plan, the closest existing thing, a first test, what success looks like, cost |
+| gate | code | complete (`IDEA_INCOMPLETE`), traced (`NOT_TRACED`), names prior art (`PRIOR_ART_MISSING`), testable (`UNTESTABLE`), not the same idea twice (`DUPLICATE_IDEA`), not already planned (`ALREADY_PLANNED`) |
+| challenge | a second agent, given only the ideas | the strongest objection to each, in its own words, and keep / revise / drop |
+| rework | R&D | an idea sent back must change or be withdrawn (`CHALLENGE_UNRESOLVED`); this happens once |
+| package | code | `proposals.md`: every idea with the objection that travels with it |
+
+"Nothing worth proposing, because ..." is an accepted result.
+
+In a project, a task of kind `ideas` produces proposals. They are never adopted by the team:
+
+```bash
+agent-forge project proposals <dir>
+agent-forge project adopt <dir> T6/I2 --reviewer "<owner>"      # becomes a new requirement
+agent-forge project decline <dir> T6/I3 --reviewer "<owner>" --note "why"
+agent-forge project plan <dir>                                   # the plan must now cover the new requirement
+```
+
+An adopted proposal is a new requirement the approved plan does not cover, so the project goes to
+its `replan` phase: nothing is built on the idea until a person has approved a plan that includes it.
+
+What the gates do not show: whether an idea is good, feasible, or new to the world. "Not already
+planned" and "not a duplicate" are word-overlap checks that a rewording can defeat. The challenger
+argues a side; it is not a judge. A new plan is written from scratch, so task numbers may change
+and finished work may be redone.

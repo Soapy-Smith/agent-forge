@@ -1,6 +1,6 @@
 # project_plan - a project plan that is only accepted when every task in it is checkable.
 name: project_plan
-version: 0.2.0
+version: 0.3.0
 description: >
   Turn a goal and its requirements into milestones and tasks that other gated workflows carry out.
   The gate accepts a plan only if every requirement is served by a task, every task serves a

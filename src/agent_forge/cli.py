@@ -1596,6 +1596,9 @@ def _print_project(view: dict[str, Any]) -> None:
             out.print(f"  {t['id']:<5} {t['kind']:<12} {t['state']:<22} {escape(t['title'][:70])}", soft_wrap=True)
     for c in view["changes"][-3:]:
         out.print(f"changed: {c['requirement']} by {escape(c['by'])} at {c['at'][:16]}", soft_wrap=True)
+    waiting = [p for p in view.get("proposals") or [] if not p["decision"]]
+    if waiting:
+        out.print(f"{len(waiting)} R&D proposal(s) wait for the owner: agent-forge project proposals {view['root']}", soft_wrap=True, markup=False)
     out.print(f"next: {view['next']}", soft_wrap=True, markup=False)
 
 
@@ -1712,6 +1715,56 @@ def project_change(
     change = _project_call(project_mod.change_requirement, path, requirement_id, text, reviewer)
     out.print(f"{requirement_id} changed by {escape(change['by'])}. Tasks serving it: {', '.join(change['affected_tasks']) or 'none in the approved plan'}")
     out.print("their finished work is out of date; sign-offs that covered it will be withdrawn on the next run", soft_wrap=True)
+
+
+@project_app.command("proposals")
+@_guard
+def project_proposals(
+    path: Path = typer.Argument(...),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """The ideas the team's R&D member proposed, each with the challenger's strongest objection and the owner's decision."""
+    rows = _project_call(project_mod.proposals, path)
+    if as_json:
+        _json_out({"proposals": rows})
+        return
+    if not rows:
+        out.print("no proposals yet (they come from accepted tasks of kind `ideas`)")
+    for p in rows:
+        d = p["decision"]
+        state = f"{d['decision']} by {d['by']}" + (f" as {d['requirement']}" if d.get("requirement") else "") if d else "waiting for the owner"
+        out.print(f"[bold]{p['key']}[/]  {escape(str(p.get('title')))}  [{p.get('cost')}; challenger: {p.get('challenger_verdict')}]  {escape(state)}", soft_wrap=True)
+        out.print(f"  {escape(str(p.get('idea')))}", soft_wrap=True)
+        out.print(f"  against: {escape(str(p.get('strongest_objection')))}", soft_wrap=True)
+    if any(not p["decision"] for p in rows):
+        out.print(f"decide: agent-forge project adopt|decline {path} <proposal> --reviewer <name>", soft_wrap=True, markup=False)
+
+
+@project_app.command("adopt")
+@_guard
+def project_adopt(
+    path: Path = typer.Argument(...),
+    proposal: str = typer.Argument(..., metavar="PROPOSAL", help="e.g. T6/I2 (see `project proposals`)."),
+    reviewer: str = typer.Option(..., "--reviewer", help="The owner who adopts it."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Adopt an R&D proposal: it becomes a new requirement. The plan must then be extended and approved again."""
+    got = _project_call(project_mod.decide_proposal, path, proposal, "adopted", reviewer, note)
+    out.print(f"{proposal} adopted by {escape(got['by'])} as requirement {got['requirement']}")
+    out.print(f"next: agent-forge project plan {path}    (the approved plan does not cover {got['requirement']} yet)", soft_wrap=True, markup=False)
+
+
+@project_app.command("decline")
+@_guard
+def project_decline(
+    path: Path = typer.Argument(...),
+    proposal: str = typer.Argument(..., metavar="PROPOSAL"),
+    reviewer: str = typer.Option(..., "--reviewer", help="The owner who declines it."),
+    note: str = typer.Option("", "--note", help="Why (kept on record)."),
+) -> None:
+    """Decline an R&D proposal. It stays on record with the reason."""
+    got = _project_call(project_mod.decide_proposal, path, proposal, "declined", reviewer, note)
+    out.print(f"{proposal} declined by {escape(got['by'])}")
 
 
 @app.command("verify-trace")

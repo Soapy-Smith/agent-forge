@@ -1,6 +1,6 @@
 # deliverable - a written work product, accepted only when it meets stated acceptance criteria.
 name: deliverable
-version: 0.1.1
+version: 0.2.0
 description: >
   Write one document (a plan, a proposal, an analysis, a procedure, a decision memo) against a brief
   and a list of acceptance criteria. Criteria that code can decide (required sections, required or
@@ -15,6 +15,8 @@ inputs:
   audience: {type: string, required: false, default: "", description: Who reads it.}
   requirements: {type: array, required: false, default: [], description: Requirement texts this deliverable has to satisfy (shown to the author).}
   context:  {type: array,  required: false, default: [], description: Paths of earlier work to build on (read by the worker, shown to the author as data).}
+  panel:    {type: array,  required: false, default: [], description: "A round table of critics: up to 3 seats [{seat, lens}]. Each reads the draft through its lens; must-fix objections send it back."}
+  panel_rounds: {type: integer, required: false, default: 2, description: "How many times the round table may send the draft back (1 to 3). Objections left after that go to the owner."}
 
 required_outputs:
   - {name: deliverable, path: deliverable.md, description: The document.}
@@ -24,7 +26,7 @@ allowed_tools: [write_file, read_file]
 forbidden_actions: ["tool:fetch_url", "network:*"]
 
 max_attempts: 3
-tool_budget: 24
+tool_budget: 60
 cost_cap_usd: 2.00
 timeout_s: 900
 
@@ -36,6 +38,7 @@ gates:
   PreStop:
     - {name: verify_draft,   type: python, target: "evals/verify.py:draft",    matcher: "^draft$"}
     - {name: verify_review,  type: python, target: "evals/verify.py:review",   matcher: "^review$"}
+    - {name: verify_seat,    type: python, target: "evals/verify.py:seat",     matcher: "^seat[123]$"}
     - {name: verify_package, type: python, target: "evals/verify.py:packaged", matcher: "^package$"}
     - {name: outputs_exist, type: builtin, target: required_outputs_exist, matcher: "^package$", config: {use_contract_outputs: true}}
 
@@ -44,6 +47,7 @@ definition_of_done:
   - "The document meets every criterion that code can decide and contains no placeholder text (CRITERION_NOT_MET, PLACEHOLDER, EMPTY, TOO_LONG)."
   - "Every judged criterion has one verdict from a reviewer that saw only the document, and each verdict quotes the document (REVIEW_INCOMPLETE, REVIEW_UNKNOWN_CRITERION, VERDICT_NOT_GROUNDED)."
   - "No passage the reviewer objected to is still in the document (REVIEW_FINDING_UNRESOLVED)."
+  - "Every round-table objection quotes the document, a seat raises at most three must-fix objections per look, and none blocks after the last round (PANEL_INVALID, OBJECTION_NOT_GROUNDED, OBJECTION_INVALID, TOO_MANY_MUST_FIX, PANEL_ROUND_OVER)."
   - "acceptance.md records every criterion as met, for exactly the accepted document (REPORT_INVALID, ARTIFACT_MISMATCH)."
 
 approval:

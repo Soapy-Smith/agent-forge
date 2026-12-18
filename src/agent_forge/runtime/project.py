@@ -42,7 +42,7 @@ __all__ = ["Project", "ProjectError", "change_requirement", "init_project", "mak
            "sign_off", "status"]
 
 #: the file of a finished task that later tasks may build on
-PRIMARY_OUTPUT = {"deliverable": "deliverable.md", "brief": "brief.md", "code": "report.md", "research": "notes.md"}
+PRIMARY_OUTPUT = {"deliverable": "deliverable.md", "brief": "brief.md", "code": "report.md", "research": "notes.md", "ideas": "proposals.md"}
 _RID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,15}$")
 
 
@@ -207,9 +207,19 @@ def _task_hash(task: dict[str, Any], cfg: ProjectConfig) -> str:
     return base + "-" + digest.hexdigest()[:8]
 
 
-def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds: dict[str, str]) -> dict[str, Any]:
+def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds: dict[str, str],
+              tasks: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     reqs = {r.id: r.text for r in cfg.requirements}
     kind = task["kind"]
+    # what the tasks it depends on produced: later work builds on earlier, accepted work
+    context = [str(project.line_dir / "runs" / dep / "workspace" / PRIMARY_OUTPUT[kinds[dep]])
+               for dep in task.get("after") or [] if dep in kinds] + list(cfg.references)
+    if kind == "ideas":
+        return {"workflow": "ideas", "inputs": {
+            "goal": cfg.goal, "requirements": [f"{r.id}: {r.text}" for r in cfg.requirements], "focus": task.get("focus") or task.get("objective") or "",
+            # everything the plan already contains: an idea has to differ from these
+            "existing": [f"{t.get('title')}: {t.get('objective')}" for tid, t in (tasks or {}).items() if tid != task.get("id")],
+            "context": context}}
     if kind == "brief":
         return {"workflow": "verified_brief", "inputs": {"question": task["question"], **({"audience": cfg.audience} if cfg.audience else {})},
                 "corpus_dir": cfg.sources}
@@ -220,9 +230,8 @@ def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds:
     return {"workflow": "deliverable", "inputs": {
         "brief": task["objective"], "criteria": task["criteria"], "audience": task.get("audience") or cfg.audience,
         "requirements": [f"{r}: {reqs[r]}" for r in task.get("satisfies") or [] if r in reqs],
-        # what the tasks it depends on produced: later work builds on earlier, accepted work
-        "context": [str(project.line_dir / "runs" / dep / "workspace" / PRIMARY_OUTPUT[kinds[dep]])
-                    for dep in task.get("after") or [] if dep in kinds] + list(cfg.references),
+        "context": context,
+        **({"panel": task["panel"], "panel_rounds": int(task.get("panel_rounds") or 2)} if task.get("panel") else {}),
     }}
 
 
@@ -279,7 +288,7 @@ def _sync(project: Project) -> dict[str, Any]:
     for tid, task in tasks.items():
         if order.index(task["milestone"]) > open_to or (line.queue / f"{tid}.yaml").exists():
             continue
-        spec = _job_spec(task, cfg, project, kinds)
+        spec = _job_spec(task, cfg, project, kinds, tasks)
         factory.add_job(line, tid, workflow=spec["workflow"], inputs=spec["inputs"], corpus_dir=spec.get("corpus_dir"),
                         after=[a for a in task.get("after") or []], note=task["title"])
         state["tasks"][tid] = {"hash": hashes[tid], "queued_at": now_iso(), "plan_run": run_id}
@@ -349,6 +358,62 @@ def change_requirement(root: Path, requirement_id: str, text: str, reviewer: str
 
 
 # --------------------------------------------------------------------------- #
+# R&D proposals: the team proposes, the owner decides
+# --------------------------------------------------------------------------- #
+
+
+def proposals(root: Path) -> list[dict[str, Any]]:
+    """Every idea the project's accepted `ideas` tasks produced, with the owner's decision if there is one."""
+    project = Project(root)
+    decided = project.load().get("proposals") or {}
+    got = project.approved_plan()
+    out = []
+    for task in (got[1]["tasks"] if got else []):
+        run_dir = project.line_dir / "runs" / str(task["id"])
+        if task.get("kind") != "ideas" or not (run_dir / "state.json").is_file() or read_state(run_dir).get("status") != "ACCEPTED":
+            continue
+        try:
+            data = json.loads((run_dir / "workspace" / "proposals.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for p in data.get("proposals") or []:
+            key = f"{task['id']}/{p.get('id')}"
+            out.append({"key": key, "task": task["id"], **p, "decision": decided.get(key) or None})
+    return out
+
+
+def decide_proposal(root: Path, key: str, decision: str, reviewer: str, note: str = "") -> dict[str, Any]:
+    """Record the owner's decision on a proposal. Adopting one adds it as a requirement; the plan then has to be
+    extended and approved again before any work on it starts. Nothing adopts a proposal but this call."""
+    if decision not in ("adopted", "declined"):
+        raise ProjectError("a proposal is adopted or declined")
+    if not reviewer.strip():
+        raise ProjectError("a decision on a proposal needs the name of the person who made it")
+    project = Project(root)
+    found = next((p for p in proposals(root) if p["key"] == key), None)
+    if found is None:
+        known = ", ".join(p["key"] for p in proposals(root)) or "none yet"
+        raise ProjectError(f"no proposal {key!r} (proposals: {known})")
+    if found["decision"]:
+        raise ProjectError(f"proposal {key} was already {found['decision']['decision']} by {found['decision']['by']}")
+    state = project.load()
+    entry: dict[str, Any] = {"decision": decision, "by": reviewer.strip(), "at": now_iso(), "note": note, "title": found.get("title")}
+    if decision == "adopted":
+        raw = yaml.safe_load(project.config_path.read_text(encoding="utf-8"))
+        numbers = [int(m.group(1)) for r in raw["requirements"] if (m := re.fullmatch(r"R(\d+)", str(r["id"])))]
+        rid = f"R{max(numbers, default=0) + 1}"
+        text = " ".join(f"{found.get('title')}: {found.get('idea')}".split())[:600]
+        raw["requirements"].append({"id": rid, "text": text})
+        project.config_path.write_text(yaml.safe_dump(raw, sort_keys=False, width=100), encoding="utf-8")
+        entry["requirement"] = rid
+        state["changes"].append({"requirement": rid, "from": "", "to": text, "by": reviewer.strip(), "at": entry["at"],
+                                 "because": f"adopted R&D proposal {key}"})
+    state.setdefault("proposals", {})[key] = entry
+    project.save(state)
+    return {"key": key, **entry}
+
+
+# --------------------------------------------------------------------------- #
 # status: derived, never typed in
 # --------------------------------------------------------------------------- #
 
@@ -359,7 +424,7 @@ def status(root: Path) -> dict[str, Any]:
     state = project.load()
     runs = project.plan_runs()
     view: dict[str, Any] = {"project": cfg.name, "goal": cfg.goal, "root": str(project.root), "plan_run": None, "plan_runs": runs,
-                            "milestones": [], "requirements": [], "inbox": [], "changes": state["changes"], "withdrawn": state["withdrawn"],
+                            "milestones": [], "requirements": [], "inbox": [], "changes": state["changes"], "withdrawn": state["withdrawn"], "proposals": [],
                             "stop": None, "cost_usd": 0.0, "phase": "planning", "next": ""}
     got = project.approved_plan()
     if got is None:
@@ -373,6 +438,9 @@ def status(root: Path) -> dict[str, Any]:
         return view
     run_id, plan = got
     R = _plan_rules()
+    view["proposals"] = [{"key": p["key"], "title": p.get("title"), "challenger": p.get("challenger_verdict"),
+                          "decision": (p["decision"] or {}).get("decision"), "by": (p["decision"] or {}).get("by"),
+                          "requirement": (p["decision"] or {}).get("requirement")} for p in proposals(root)]
     {r.id: r.text for r in cfg.requirements}
     line = project.line()
     board = line.board() if line else {"jobs": [], "stop": None, "cost_usd": 0.0}
@@ -453,6 +521,12 @@ def render_status(view: dict[str, Any]) -> str:
         md += ["", "## Waiting for a person", ""] + [f"- {i['kind']}" + (f" {i['job']}" if i["job"] else "") + f": `{i['command']}`" for i in view["inbox"]]
     if view["changes"]:
         md += ["", "## Requirement changes", ""] + [f"- {c['at']}: {c['requirement']} changed by {c['by']}: \"{cell(c['from'])}\" -> \"{cell(c['to'])}\"" for c in view["changes"]]
+    if view.get("proposals"):
+        md += ["", "## R&D proposals", "", "Proposed by the team. Only the owner adopts or declines one; an adopted proposal becomes a requirement.", "",
+               "| proposal | title | challenger | owner's decision |", "| --- | --- | --- | --- |"]
+        md += [f"| {p['key']} | {cell(p['title'])} | {p['challenger']} | "
+               + (f"{p['decision']} by {p['by']}" + (f" (now {p['requirement']})" if p.get("requirement") else "") if p["decision"] else "waiting for the owner")
+               + " |" for p in view["proposals"]]
     if view["withdrawn"]:
         md += ["", "## Withdrawn sign-offs", ""] + [f"- {w['milestone']} (was signed by {w['reviewer']}): {w['because']}" for w in view["withdrawn"]]
     md += ["", f"Plan: run `{view['plan_run'] or 'none approved'}`. Cost so far: ${view['cost_usd']:.4f}."]

@@ -21,6 +21,10 @@ TYPES = ("sections", "contains", "absent", "min_words", "max_words", "table", "j
 PLACEHOLDERS = re.compile(r"\b(TODO|TBD|FIXME|lorem ipsum)\b|\[(insert|placeholder|your )[^\]]*\]|<placeholder>", re.IGNORECASE)
 MAX_CHARS = 120_000
 CONTEXT_BUDGET = 40_000
+MAX_SEATS = 3            # the workflow has three seat nodes; unused seats do nothing
+MAX_PANEL_ROUNDS = 3
+MAX_MUST_FIX = 3         # per seat and look: a critic has to choose what matters
+WEIGHTS = ("must_fix", "consider")
 OPEN, CLOSE = "<<<TASK_JSON", "TASK_JSON>>>"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 
@@ -122,3 +126,36 @@ def parse_task_block(content: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return task if isinstance(task, dict) else None
+
+
+def panel(inputs: dict[str, Any]) -> list[dict[str, str]]:
+    """The round table's seats as given to the run: [{seat, lens}], at most MAX_SEATS."""
+    raw = inputs.get("panel")
+    return [{"seat": " ".join(str(x.get("seat") or "").split()), "lens": " ".join(str(x.get("lens") or "").split())}
+            for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+
+def panel_rounds(inputs: dict[str, Any]) -> int:
+    """How many times the panel may send the document back (1..MAX_PANEL_ROUNDS, default 2)."""
+    try:
+        n = int(inputs.get("panel_rounds") or 2)
+    except (TypeError, ValueError):
+        n = 2
+    return max(1, min(MAX_PANEL_ROUNDS, n))
+
+
+def panel_problems(inputs: dict[str, Any]) -> list[str]:
+    raw = inputs.get("panel")
+    if raw in (None, []):
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_SEATS:
+        return [f"`panel` must be a list of at most {MAX_SEATS} seats"]
+    out, names = [], set()
+    for i, x in enumerate(raw, 1):
+        if not isinstance(x, dict) or not _ID.match(str(x.get("seat") or "")) or word_count(str(x.get("lens") or "")) < 3:
+            out.append(f"seat {i} needs `seat` (a short name without spaces) and `lens` (what this critic looks for)")
+        elif x["seat"] in names:
+            out.append(f"seat name '{x['seat']}' is used twice")
+        else:
+            names.add(x["seat"])
+    return out
