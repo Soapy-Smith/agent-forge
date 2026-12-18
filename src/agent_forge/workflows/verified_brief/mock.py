@@ -129,6 +129,11 @@ def responder(model: str, messages: list[dict[str, Any]], params: dict[str, Any]
     if task is None:
         return "mock response (no task block in the prompt)"
     kind = task.get("task")
+    if kind == "plan_search":
+        # the stand-in proposes one keyword query built from the question's content words
+        rules = _load("evals/rules.py")
+        words = list(dict.fromkeys(rules.content_words(str(task.get("question") or ""))))
+        return {"queries": [" ".join(words)] if words else []}
     if kind in ("discover", "challenge"):
         return build_packet(task)
     if kind == "synthesize":

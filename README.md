@@ -69,6 +69,35 @@ A run pauses with status `AWAITING_MODEL` (exit code 5) and hands over the exact
 schema; a rejected answer comes back as a repair request with the gate's defect list. Attempts are
 still counted by the runtime. See [docs/HOST_MODE.md](docs/HOST_MODE.md).
 
+### Use your own documents
+
+```bash
+agent-forge run verified_brief --source report.pdf --source notes.docx -i question="..."
+agent-forge ingest ./documents --out ./corpus      # or convert once and reuse with --corpus-dir
+```
+
+`ingest` turns PDF, DOCX, HTML, Markdown and text into a corpus: it removes page headers and
+footers, joins wrapped lines so sentences stay whole, and warns about pages with no text layer
+(scans), because text that was never extracted cannot be searched or quoted. Workers then search
+the corpus by passage (`search_passages`, `read_passage`, `corpus_outline`), not by whole
+document, and every run records which documents and how many passages reached the model. The
+approval package shows that coverage, including documents that were never retrieved.
+
+### Measure it
+
+```bash
+agent-forge eval verified_brief                       # the pack's suite, under the active profile
+agent-forge eval verified_brief --profile anthropic --baseline eval_reports/<earlier>/report.json
+```
+
+`eval` runs a fixed set of cases end to end and reports how many ended the way they should,
+false accepts (bad work let through), false rejects (good work blocked), repairs that
+recovered, and cost, tokens and tool calls per correctly accepted result. Cases that script a
+misbehaving model run under the mock profile only; the others measure the real model. Exit
+code 6 means a case ended the wrong way or the suite regressed against the baseline. A suite is
+a `suite.yaml` (see `workflows/verified_brief/eval_suite/`); run it whenever the model, a tool,
+a gate or the graph changes.
+
 ## The layers and what each guarantees
 
 | Layer | Module | Guarantee |
@@ -123,7 +152,7 @@ the workspace. A deliverable path only ever holds an accepted artifact: when a n
 - `--force NODE` runs that node's worker and gates again even though it passed.
 
 Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `AWAITING_MODEL`, `APPROVED`, `REJECTED`,
-`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model,
+`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way,
 2 blocked, 3 exhausted, 4 failed, 1 usage or configuration error (including a refused resume
 or approval), 130 interrupted with Ctrl-C (the run stays `RUNNING` and can be resumed). A
 worker that calls `sys.exit()` is a failed attempt, never exit code 0.
@@ -207,8 +236,8 @@ Both independent reviews, with every finding and its resolution, are in `docs/re
 ## CLI
 
 `run`, `resume`, `list`, `workflows`, `inspect`, `approve`, `verify-trace`, `validate`,
-`models`, `gates`, `init`, `version`. Every command has `--help`. Useful `run` options:
-`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--force NODE`,
+`models`, `gates`, `init`, `ingest`, `eval`, `pending`, `answer`, `version`. Every command has `--help`. Useful `run` options:
+`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--source FILE`, `--host`, `--force NODE`,
 `--approve-tool NAME`, `--tool-budget N`, `--json`. `resume` adds `--no-retry-blocked`,
 `--accept-pack-change` and `--max-resumes N`. `AGENT_FORGE_RUNS` sets the runs directory.
 `verify-trace` checks the hash chain and the anchor in `state.json`.

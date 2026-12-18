@@ -312,8 +312,17 @@ class FakeHarness:
         self.calls.append((name, dict(args)))
         if name in self.fail:
             return self.fail[name]
-        if name == "search_corpus":
-            return ToolResult(ok=True, output=[{"path": p, "title": "x", "excerpt": t[:50]} for p, t in self.files.items()])
+        if name == "search_passages":
+            from agent_forge.runtime.corpus import doc_hash, split_passages
+
+            hits = []
+            for path, text in self.files.items():
+                for p in split_passages(text, path.split(":", 1)[1], doc_hash(text.encode())):
+                    hits.append(p.public(1.0))
+            return ToolResult(ok=True, output=hits)
+        if name == "corpus_outline":
+            return ToolResult(ok=True, output={"documents": [{"path": p, "title": "x", "passages": 1} for p in self.files],
+                                               "passages_total": len(self.files)})
         if name == "read_file":
             return ToolResult(ok=True, output={"path": args["path"], "content": self.files[args["path"]], "truncated": False})
         return ToolResult(ok=True, output={})
@@ -338,20 +347,47 @@ def test_retrieve_is_deterministic_hashes_files_skips_readme_and_caches_per_run(
     sources = asyncio.run(COMMON.retrieve(_ctx(h, "run-cache-1"), [Q]))
     assert [s.url for s in sources] == ["corpus:a.md", "corpus:b.md"] and [s.id for s in sources] == ["S1", "S2"]
     assert [s.title for s in sources] == ["Press release", "Audit memo"]
-    assert sources[0].excerpt == "Northwind Robotics reported FY2025 revenue of $48.2 million. Growth was strong."
+    assert "Northwind Robotics reported FY2025 revenue of $48.2 million. Growth was strong." in sources[0].excerpt
     for s in sources:
+        assert s.excerpt in FILES[s.url], "an excerpt is a verbatim slice of its corpus file"
         assert s.retrieved_at == "sha256:" + hashlib.sha256(FILES[s.url].encode()).hexdigest()
-    assert [c[0] for c in h.calls] == ["search_corpus", "read_file", "read_file"]
+    assert [c[0] for c in h.calls] == ["search_passages"]
 
     again = asyncio.run(COMMON.retrieve(_ctx(h, "run-cache-1"), [Q]))
-    assert again == sources and len(h.calls) == 3, "a retry must not search and read again"
+    assert again == sources and len(h.calls) == 1, "a retry must not search again"
     again[0].excerpt = "mutated by the caller"
     assert asyncio.run(COMMON.retrieve(_ctx(h, "run-cache-1"), [Q]))[0].excerpt == sources[0].excerpt
     asyncio.run(COMMON.retrieve(_ctx(h, "run-cache-2"), [Q]))
-    assert len(h.calls) == 6, "another run retrieves for itself"
+    assert len(h.calls) == 2, "another run retrieves for itself"
     stale = [Defect(code="SOURCE_HASH_MISMATCH", location="sources/S1")]
     asyncio.run(COMMON.retrieve(_ctx(h, "run-cache-1", stale), [Q]))
-    assert len(h.calls) == 9, "the cache is dropped when the corpus changed under it"
+    assert len(h.calls) == 3, "the cache is dropped when the corpus changed under it"
+    two = FakeHarness(FILES)
+    asyncio.run(COMMON.retrieve(_ctx(two, "run-cache-3"), [Q, "restated revenue"]))
+    assert [c[0] for c in two.calls] == ["search_passages", "search_passages"], "one search per query"
+
+
+def test_retrieval_is_capped_per_document_and_fused_across_queries():
+    files = {"corpus:long.md": "# Long\n\n" + "\n\n".join(
+        f"Section {i}. Northwind Robotics revenue detail number {i} is discussed here at length. " * 12 for i in range(9)),
+        "corpus:short.md": "# Short\n\nNorthwind Robotics revenue was restated by the auditor in the memo."}
+    sources = asyncio.run(COMMON.retrieve(_ctx(FakeHarness(files), "run-cap"), [Q], per_document=3))
+    by_doc = {}
+    for s in sources:
+        by_doc[s.url] = by_doc.get(s.url, 0) + 1
+    assert by_doc["corpus:long.md"] == 3 and by_doc["corpus:short.md"] == 1, "one long document cannot crowd out the rest"
+
+
+def test_coverage_report_names_documents_that_were_never_retrieved():
+    h = FakeHarness(FILES)
+    ctx = _ctx(h, "run-cov")
+    ctx.tracer = SimpleNamespace(emit=lambda *a, **k: None)
+    sources = asyncio.run(COMMON.retrieve(ctx, [Q]))
+    report = asyncio.run(COMMON.write_coverage(ctx, "discover", [Q], sources[:1]))
+    assert report["passages_retrieved"] == 1 and report["queries"] == [Q]
+    assert set(report["never_retrieved"]) == {"corpus:b.md", "corpus:README.md"}
+    written = [c for c in h.calls if c[0] == "write_file"]
+    assert written and written[-1][1]["path"] == "evidence/discover.coverage.json"
 
 
 def _failed(*codes):
@@ -361,23 +397,13 @@ def _failed(*codes):
 
 def test_tool_failures_become_typed_errors():
     with pytest.raises(COMMON.ToolFailure, match="^CORPUS_MISSING: it failed"):
-        asyncio.run(COMMON.retrieve(_ctx(FakeHarness(FILES, {"search_corpus": _failed("CORPUS_MISSING")}), "f1"), [Q]))
+        asyncio.run(COMMON.retrieve(_ctx(FakeHarness(FILES, {"search_passages": _failed("CORPUS_MISSING")}), "f1"), [Q]))
     # the fatal code is reported even when it is not the first defect of a merged verdict
     with pytest.raises(COMMON.ToolFailure, match="^PERMISSION_DENIED"):
-        asyncio.run(COMMON.retrieve(_ctx(FakeHarness(FILES, {"read_file": _failed("GATE_REPAIR", "PERMISSION_DENIED")}), "f2"), [Q]))
+        asyncio.run(COMMON.retrieve(
+            _ctx(FakeHarness(FILES, {"search_passages": _failed("GATE_REPAIR", "PERMISSION_DENIED")}), "f2"), [Q]))
     with pytest.raises(BudgetExceeded):
-        asyncio.run(COMMON.retrieve(_ctx(FakeHarness(FILES, {"search_corpus": _failed("TOOL_BUDGET_EXCEEDED")}), "f3"), [Q]))
-    big = FakeHarness(FILES)
-
-    async def truncated(name, args, *, node_id="", attempt=1):
-        out = await FakeHarness.call_tool(big, name, args)
-        if name == "read_file":
-            out.output["truncated"] = True
-        return out
-
-    big.call_tool = truncated
-    with pytest.raises(COMMON.ToolFailure, match="^FILE_TOO_LARGE"):
-        asyncio.run(COMMON.retrieve(_ctx(big, "f4"), [Q]))
+        asyncio.run(COMMON.retrieve(_ctx(FakeHarness(FILES, {"search_passages": _failed("TOOL_BUDGET_EXCEEDED")}), "f3"), [Q]))
     assert asyncio.run(COMMON.call(_ctx(FakeHarness(FILES, {"list_dir": _failed("TOOL_ERROR")}), "f5"), "list_dir", {}, required=False)) is None
 
 

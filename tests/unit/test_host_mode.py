@@ -44,6 +44,18 @@ async def drive(tmp_path, answer=good, run_id="h1", max_rounds=12):
     return result, seen
 
 
+async def to_claims_round(tmp_path, run_id="h1"):
+    """Start a host run and answer the two search-plan requests, so the claim requests are pending."""
+    first = await run_workflow("verified_brief", {"question": QUESTION}, runs_root=tmp_path, run_id=run_id, host=True)
+    store = RunStore.open(tmp_path, run_id)
+    assert all("queries" in r["json_schema"]["properties"] for r in first.pending), "round 1 asks for search plans"
+    for req in first.pending:
+        submit_answer(store, req["request_id"], good(req))
+    second = await resume_run(run_id, runs_root=tmp_path, retry_blocked=False)
+    assert sorted(r["request_id"] for r in second.pending) == ["challenge.a1.c2", "discover.a1.c2"]
+    return second, store
+
+
 def kinds(run_dir, kind):
     return [e for e in read_trace(run_dir / "trace.jsonl") if e["kind"] == kind]
 
@@ -53,21 +65,23 @@ async def test_run_pauses_for_the_host_and_finishes_through_the_gates(tmp_path):
     assert first.status == "AWAITING_MODEL"
     assert sorted(r["request_id"] for r in first.pending) == ["challenge.a1.c1", "discover.a1.c1"]  # both branches at once
     req = first.pending[0]
-    assert req["json_schema"]["properties"]["claims"] and req["messages"][0]["role"] == "system"
+    assert req["json_schema"]["properties"]["queries"] and req["messages"][0]["role"] == "system"
     assert first.nodes["synthesize"]["status"] == "SKIPPED" and not (first.run_dir / "workspace/brief.md").exists()
     assert json.loads((first.run_dir / "state.json").read_text())["status"] == "AWAITING_MODEL"
 
     result, rounds = await drive(tmp_path)
     assert result.status == "ACCEPTED", result.reason
-    assert rounds == [["discover.a1.c1", "challenge.a1.c1"], ["synthesize.a1.c1"]] or \
-        [sorted(r) for r in rounds] == [["challenge.a1.c1", "discover.a1.c1"], ["synthesize.a1.c1"]]
+    assert [sorted(r) for r in rounds] == [["challenge.a1.c1", "discover.a1.c1"],   # search plans
+                                           ["challenge.a1.c2", "discover.a1.c2"],   # claims
+                                           ["synthesize.a1.c1"]]
     assert all(n["attempts"] == 1 for n in result.nodes.values()), "waiting for the host must not consume attempts"
     state = json.loads((result.run_dir / "state.json").read_text())
     assert state["retry_count"] == 0, "continuing after an answer is not a retry"
     calls = kinds(result.run_dir, "llm.call")
     assert {c["model"] for c in calls} == {"host/worker", "host/verifier", "host/orchestrator"}
+    assert len(calls) == 5 + 2, "plan and claims per branch, the brief plan, and the two plans replayed once"
     assert all(c["answered_by"] == "test-host" and c["cost_usd"] == 0 for c in calls)
-    assert result.budget["cost_usd"] == 0 and result.budget["tool_calls"] <= 19, "replayed attempts are not charged twice"
+    assert result.budget["cost_usd"] == 0 and result.budget["tool_calls"] <= 17, "replayed attempts are not charged twice"
     assert verify_trace(result.run_dir / "trace.jsonl")[0]
     assert "[C1]" in (result.run_dir / "workspace/brief.md").read_text()
 
@@ -81,8 +95,7 @@ async def test_a_rejected_answer_comes_back_as_a_repair_request_with_the_defects
             return bad_quote(req)
         return good(req)
 
-    first = await run_workflow("verified_brief", {"question": QUESTION}, runs_root=tmp_path, run_id="h1", host=True)
-    store = RunStore.open(tmp_path, "h1")
+    first, store = await to_claims_round(tmp_path)
     for req in first.pending:
         submit_answer(store, req["request_id"], once_bad(req))
     second = await resume_run("h1", runs_root=tmp_path, retry_blocked=False)
@@ -102,6 +115,9 @@ async def test_a_rejected_answer_comes_back_as_a_repair_request_with_the_defects
             submit_answer(store, req["request_id"], good(req))
         result = await resume_run("h1", runs_root=tmp_path, retry_blocked=False)
     assert result.status == "ACCEPTED" and result.nodes["discover"]["attempts"] == 2
+    searches = [e for e in kinds(result.run_dir, "tool.requested") if e.get("tool") == "search_passages" and e.get("node_id") == "discover"]
+    assert result.budget["tool_calls"] <= 15 + 2, "a repair in a later process reads its retrieval back: no new searches charged"
+    assert len(searches) <= 2 * 3, "searches happen only in the (replayed) first attempt, never in the repair"
 
 
 async def test_the_host_cannot_talk_its_way_past_the_gates_or_the_attempt_limit(tmp_path):
@@ -111,17 +127,17 @@ async def test_the_host_cannot_talk_its_way_past_the_gates_or_the_attempt_limit(
     assert result.nodes["discover"]["attempts"] <= 3, "max_attempts is counted by the runtime, not the host"
     assert not (result.run_dir / "workspace/brief.md").exists()
     discover_requests = [rid for r in rounds for rid in r if rid.startswith("discover.")]
-    assert discover_requests == ["discover.a1.c1", "discover.a2.c1", "discover.a3.c1"]
+    assert discover_requests == ["discover.a1.c1", "discover.a1.c2", "discover.a2.c1", "discover.a3.c1"], \
+        "one search plan, then one claims request per attempt: the plan is not asked for again"
 
 
 async def test_an_answer_that_does_not_fit_the_schema_is_returned_not_counted(tmp_path):
-    first = await run_workflow("verified_brief", {"question": QUESTION}, runs_root=tmp_path, run_id="h1", host=True)
-    store = RunStore.open(tmp_path, "h1")
+    first, store = await to_claims_round(tmp_path)
     for req in first.pending:
         submit_answer(store, req["request_id"], {"claims": "not a list"} if req["node_id"] == "discover" else good(req))
     second = await resume_run("h1", runs_root=tmp_path, retry_blocked=False)
     again = next(r for r in second.pending if r["node_id"] == "discover")
-    assert again["request_id"] == "discover.a1.c1" and again["invalid_submissions"] == 1
+    assert again["request_id"] == "discover.a1.c2" and again["invalid_submissions"] == 1
     assert "claims" in again["validation_error"]
     assert second.nodes["discover"]["attempts"] == 0, "a malformed answer is not an attempt"
 
@@ -176,6 +192,8 @@ async def test_mcp_service_host_mode(tmp_path):
     partial = await svc.host_submit_answers(out["run_id"], {out["pending"][0]["request_id"]: good(out["pending"][0])})
     assert partial["status"] == "AWAITING_MODEL" and len(partial["pending"]) == 1
     out = await svc.host_submit_answers(out["run_id"], {partial["pending"][0]["request_id"]: good(partial["pending"][0])})
+    assert out["status"] == "AWAITING_MODEL" and sorted(r["request_id"] for r in out["pending"]) == ["challenge.a1.c2", "discover.a1.c2"]
+    out = await svc.host_submit_answers(out["run_id"], {r["request_id"]: good(r) for r in out["pending"]})
     assert out["status"] == "AWAITING_MODEL" and [r["node_id"] for r in out["pending"]] == ["synthesize"]
     out = await svc.host_submit_answers(out["run_id"], {r["request_id"]: good(r) for r in out["pending"]})
     assert out["status"] == "ACCEPTED" and out["ok"] is True and out["pending"] == []

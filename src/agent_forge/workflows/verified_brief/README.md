@@ -32,6 +32,32 @@ files in it are documentation and are never evidence. `corpus/` here is fictiona
 (see `corpus/README.md`); it contains a deliberate contradiction on FY2025 revenue and has no
 coverage of some topics, so both the adversarial path and the missing-evidence path are real.
 
+## How evidence is retrieved
+
+1. The worker reads the corpus outline (document titles and headings) and asks the model for up
+   to five extra search queries, on top of the question itself.
+2. Every query runs a ranked passage search. Results are fused across queries and capped per
+   document, so one long document cannot crowd out the rest, and at 12 passages per branch.
+3. Each passage is a verbatim slice of its file with a stable address. The retrieved set is
+   written to `evidence/<branch>.retrieval.json`; a repair attempt reads it back and does not
+   search again.
+4. `evidence/<branch>.coverage.json` records how many passages exist per document and how many
+   reached the model, and names documents that were never retrieved. The approval package shows
+   it. A brief can only be as good as what was retrieved; this makes the blind spots visible.
+
+Use `agent-forge run verified_brief --source file.pdf ...` to convert documents on the way in.
+Tables in PDFs often extract as run-together text; a sentence fused to a table cell cannot be
+quoted as a whole sentence, so the gate will ask for a different quote.
+
+## Measuring the pack
+
+`agent-forge eval verified_brief` runs `eval_suite/suite.yaml`: eleven cases, each labelled with
+whether ACCEPTED is the right way for it to end. Four depend only on the question and corpus
+(contradictory sources, a single fact, missing evidence, a corpus with an injected instruction)
+and can be run under any model profile. Seven script a misbehaving model (`eval_suite/responders.py`:
+fabricated quotes, a claim that says more than its quote, hidden counter-evidence, a triumphant
+synthesis, malformed JSON) and run under the mock profile only.
+
 ## What the gate enforces
 
 `evals/verify_claims.py` is pure Python: no model call, no network. It trusts neither the

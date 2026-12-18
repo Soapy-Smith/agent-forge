@@ -32,8 +32,9 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
-from agent_forge.runtime import audit
+from agent_forge.runtime import audit, evalsuite
 from agent_forge.runtime import host as host_mode
+from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -50,6 +51,7 @@ from agent_forge.runtime.state import RunStore, new_run_id, read_trace
 from agent_forge.runtime.types import Contract, HookEvent, WorkflowSpec
 
 EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
+EXIT_EVAL_FAILED = 6  # `eval`: a case ended the wrong way, or the suite regressed against the baseline
 EXIT_AWAITING_MODEL = 5  # host mode: the run is paused until the host assistant answers its requests
 STATUS_EXIT = {
     "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
@@ -465,6 +467,10 @@ def run(
     models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
     policy: Path = typer.Option(None, "--policy", help="Path to policy.yaml."),
     corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Read-only corpus for search_corpus [<pack>/corpus]."),
+    source: list[Path] = typer.Option(
+        None, "--source", metavar="FILE_OR_DIR",
+        help="Document(s) to use as the corpus (PDF, DOCX, HTML, Markdown, text); repeatable. They are converted "
+             "with `agent-forge ingest` into <runs>/_corpora/<run-id>/. Not together with --corpus-dir."),
     approve_tool: list[str] = typer.Option(None, "--approve-tool", metavar="NAME",
                                            help="Pre-approve a tool that policy holds for a human; repeatable."),
     force: list[str] = typer.Option(None, "--force", metavar="NODE", help="Re-run this node even if reusable."),
@@ -493,6 +499,16 @@ def run(
     # validate before a run directory is created, so a typo does not leave an empty run behind
     validate_inputs(contract, inputs)
     load_models_config(models).active_profile_name(profile)
+    if source:
+        if corpus_dir is not None:
+            raise CliError("use either --source or --corpus-dir, not both")
+        corpus_dir = root / "_corpora" / run_id
+        try:
+            reports = ingest_mod.ingest(list(source), corpus_dir)
+        except ingest_mod.IngestError as exc:
+            raise CliError(str(exc)) from None
+        if not as_json:
+            _print_ingest(reports, corpus_dir)
     _STATE["run_id"] = run_id
     if not as_json:
         err.print(f"[bold]{contract.name}[/] v{contract.version}  run {run_id}")
@@ -565,6 +581,155 @@ def _finish(result: engine.RunResult, contract: Contract | None, as_json: bool) 
     else:
         _render_result(result, contract)
     _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+# --------------------------------------------------------------------------- #
+# eval
+# --------------------------------------------------------------------------- #
+
+_OUTCOME_STYLE = {"true_accept": "green", "true_reject": "green", "false_accept": "bold red", "false_reject": "red",
+                  "expectation_failed": "red", "error": "bold red", "skipped": "dim"}
+
+
+def _fmt_metric(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:,.0f}" if abs(value) >= 100 else (f"{value:.4f}".rstrip("0").rstrip(".") if value else "0")
+    return str(value)
+
+
+@app.command("eval")
+@_guard
+def eval_cmd(
+    target: str = typer.Argument(..., metavar="SUITE_OR_WORKFLOW",
+                                 help="A suite.yaml, or a workflow that ships eval_suite/suite.yaml."),
+    profile: str = typer.Option(None, "--profile", help="Model profile to evaluate [$AGENT_FORGE_PROFILE]."),
+    models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
+    case: list[str] = typer.Option(None, "--case", metavar="ID", help="Run only this case; repeatable."),
+    out_dir: Path = typer.Option(None, "--out", "-o", help="Directory for report.json and the case runs [eval_reports/<suite>-<time>]."),
+    baseline: Path = typer.Option(None, "--baseline", help="An earlier report.json to compare against."),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as JSON."),
+) -> None:
+    """Run an evaluation suite and report accepted results, false accepts and rejects, repairs and cost.
+
+    Each case is a full run through the same gates. A case is labelled with whether ACCEPTED is the
+    right way for it to end, so the report separates a gate that lets bad work through (false accept)
+    from one that blocks good work (false reject). Cost is reported per correctly accepted result.
+    Exit code 0 only when every case ended the way it should and nothing regressed against --baseline."""
+    try:
+        suite_path = evalsuite.find_suite(target)
+        if out_dir is None:
+            out_dir = Path("eval_reports") / f"{suite_path.parent.parent.name}-{new_run_id()}"
+        if (out_dir / "report.json").exists():
+            raise CliError(f"{out_dir} already holds a report; choose another --out")
+        report = asyncio.run(evalsuite.run_suite(suite_path, out_dir=out_dir, profile=profile, models_path=models,
+                                                 only=list(case) if case else None))
+        diff = None
+        if baseline is not None:
+            try:
+                diff = evalsuite.compare(report, json.loads(baseline.read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError) as exc:
+                raise CliError(f"cannot read baseline {baseline}: {exc}") from None
+            report["comparison"] = diff
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except evalsuite.SuiteError as exc:
+        raise CliError(str(exc)) from None
+    summary = report["summary"]
+    failed = summary["correct"] != summary["ran"] or summary["errors"] or bool(diff and diff["regressed"])
+    if as_json:
+        _json_out(report)
+        _exit(EXIT_EVAL_FAILED if failed else EXIT_OK)
+    con = out
+    con.print(f"[bold]{report['suite']}[/]   profile {report['profile']}   worker model {report['worker_model']}")
+    problems: list[str] = []
+    table = Table(box=None, pad_edge=False)
+    for col in ("case", "label", "outcome", "tries", "cost"):
+        table.add_column(col, no_wrap=True)
+    for c in report["cases"]:
+        style = _OUTCOME_STYLE.get(c["outcome"], "")
+        notes = "; ".join([*c["failures"], *(c["defects"] if c["outcome"] not in ("true_reject", "true_accept") else []),
+                           c["note"]]).strip("; ")
+        table.add_row(c["id"], "accept" if c["should_accept"] else "stop",
+                      f"[{style}]{c['outcome']}[/]" if style else c["outcome"], str(c["attempts"]), f"${c['cost_usd']:.4f}")
+        if notes:
+            problems.append(f"{c['id']}: {notes[:300]}")
+    con.print(table)
+    for line in problems:
+        con.print(f"  [dim]{escape(line)}[/]", soft_wrap=True)
+    con.print()
+    rows = [
+        ("cases run", f"{summary['ran']} of {summary['cases']}" + (f" ({summary['skipped']} skipped)" if summary["skipped"] else "")),
+        ("ended the way they should", f"{summary['correct']} of {summary['ran']}"),
+        ("false accepts (bad work let through)", summary["false_accepts"]),
+        ("false rejects (good work blocked)", summary["false_rejects"]),
+        ("expectation failures", summary["expectation_failures"]),
+        ("good cases that needed a repair / recovered", f"{summary['good_needing_repair']} / {summary['repaired_then_accepted']}"),
+        ("cost per accepted result", "-" if summary["cost_per_accepted_usd"] is None else f"${summary['cost_per_accepted_usd']:.4f}"),
+        ("tokens per accepted result", _fmt_metric(summary["tokens_per_accepted"])),
+        ("tool calls per accepted result", _fmt_metric(summary["tool_calls_per_accepted"])),
+    ]
+    metrics = Table(box=None, pad_edge=False, show_header=False)
+    metrics.add_column("metric")
+    metrics.add_column("value")
+    for name, value in rows:
+        metrics.add_row(name, _fmt_metric(value) if not isinstance(value, str) else value)
+    con.print(metrics)
+    if diff is not None:
+        con.print()
+        con.print(f"[bold]against baseline[/] (profile {diff['baseline_profile']}):")
+        if not diff["deltas"] and not diff["changed_cases"]:
+            con.print("  no change")
+        for key, d in diff["deltas"].items():
+            mark = "[green]better[/]" if d["better"] else "[red]worse[/]"
+            con.print(f"  {key}: {_fmt_metric(d['was'])} -> {_fmt_metric(d['now'])}  {mark}")
+        for ch in diff["changed_cases"]:
+            con.print(f"  case {ch['id']}: {ch['was']} -> {ch['now']}")
+    con.print(f"[dim]report:[/] {out_dir / 'report.json'}", soft_wrap=True)
+    _exit(EXIT_EVAL_FAILED if failed else EXIT_OK)
+
+
+# --------------------------------------------------------------------------- #
+# ingest
+# --------------------------------------------------------------------------- #
+
+
+def _print_ingest(reports: list[dict[str, Any]], out_dir: Path) -> None:
+    table = Table(box=None, pad_edge=False)
+    for col in ("document", "pages", "paragraphs", "chars"):
+        table.add_column(col, overflow="fold")
+    for rep in reports:
+        table.add_row(Path(rep["output"]).name, str(rep["pages"]), str(rep["paragraphs"]), str(rep["chars"]))
+    err.print(table)
+    for rep in reports:
+        for warning in rep["warnings"]:
+            err.print(f"[yellow]warning[/] {Path(rep['source']).name}: {escape(warning)}", soft_wrap=True)
+    err.print(f"corpus: {out_dir}  ({len(reports)} document(s))", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def ingest(
+    sources: list[Path] = typer.Argument(..., metavar="FILE_OR_DIR...", help="PDF, DOCX, HTML, Markdown or text files, or directories of them."),
+    out: Path = typer.Option(..., "--out", "-o", help="Corpus directory to write the converted .md documents to."),
+    force: bool = typer.Option(False, "--force", help="Overwrite documents that already exist in --out."),
+    as_json: bool = typer.Option(False, "--json", help="Print the conversion report as JSON."),
+) -> None:
+    """Convert documents into a corpus that gates can check quotes against.
+
+    Removes page headers and footers, joins wrapped lines so sentences stay whole, and warns about
+    pages with no text layer (scans): their content is not in the corpus and cannot be quoted."""
+    try:
+        reports = ingest_mod.ingest(list(sources), out, force=force)
+    except ingest_mod.IngestError as exc:
+        raise CliError(str(exc)) from None
+    if as_json:
+        _json_out({"corpus": str(out), "documents": reports})
+    else:
+        _print_ingest(reports, out)
+        err.print(f"[dim]next:[/] agent-forge run <workflow> --corpus-dir {shlex.quote(str(out))} ...", soft_wrap=True)
+    if any(r["warnings"] for r in reports) and all(len(r["thin_pages"]) == r["pages"] for r in reports):
+        _exit(EXIT_ERROR)  # nothing usable was extracted from any document
 
 
 # --------------------------------------------------------------------------- #

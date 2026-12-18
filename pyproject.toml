@@ -1,6 +1,6 @@
 [project]
 name = "agent-forge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Model-agnostic, file-system-backed agent runtime: contracts, deterministic gates, bounded repair loops, typed DAGs, audit trails, CLI + MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,7 +16,8 @@ dependencies = [
 [project.optional-dependencies]
 llm = ["litellm>=1.60"]
 mcp = ["mcp>=2.0"]
-all = ["litellm>=1.60", "mcp>=2.0"]
+ingest = ["pypdf>=4.0"]
+all = ["litellm>=1.60", "mcp>=2.0", "pypdf>=4.0"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.5"]
 
 [project.scripts]

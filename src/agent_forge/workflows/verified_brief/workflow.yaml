@@ -7,14 +7,14 @@ nodes:
     role: worker
     output_schema: EvidencePacket
     input_keys: [question, max_claims]
-    artifacts: {evidence: evidence/discover.json}
+    artifacts: {evidence: evidence/discover.json, retrieval: evidence/discover.retrieval.json, coverage: evidence/discover.coverage.json}
   - id: challenge           # Branch B: counter-evidence, runs in parallel with discover
     worker: workers/challenge.py:run
     kind: bounded
     role: verifier
     output_schema: EvidencePacket
     input_keys: [question, max_claims]
-    artifacts: {evidence: evidence/challenge.json}
+    artifacts: {evidence: evidence/challenge.json, retrieval: evidence/challenge.retrieval.json, coverage: evidence/challenge.coverage.json}
   - id: synthesize          # fan-in: merge both packets into one bounded, cited brief
     worker: workers/synthesize.py:run
     depends_on: [discover, challenge]

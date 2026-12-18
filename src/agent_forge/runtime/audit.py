@@ -374,6 +374,32 @@ def _traceability(output: Any) -> tuple[list[dict[str, Any]], list[str]]:
     return rows, flags
 
 
+def _coverage_reports(workspace: Path) -> list[dict[str, Any]]:
+    """Retrieval coverage reports a workflow left in its workspace (any `*.coverage.json`, by convention:
+    {branch, queries, passages_total, passages_retrieved, documents: [{path, passages, retrieved}], never_retrieved})."""
+    out = []
+    for path in sorted(workspace.rglob("*.coverage.json")):
+        if ".git" in path.parts or "rejected" in path.parts or path.stat().st_size > 2_000_000:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("documents"), list):
+            data["_file"] = path.relative_to(workspace).as_posix()
+            out.append(data)
+    return out
+
+
+def _coverage_documents(reports: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    docs: dict[str, int] = {}
+    for rep in reports:
+        for d in rep.get("documents") or []:
+            if isinstance(d, dict) and d.get("path"):
+                docs.setdefault(str(d["path"]), int(d.get("passages") or 0))
+    return sorted(docs.items())
+
+
 def _fmt_cap(value: Any) -> str:
     if value is None:
         return "-"
@@ -520,6 +546,21 @@ def build_approval_package(
     else:
         md += ["_The final output carries no `claims` / `sources`; nothing to trace._", ""]
 
+    coverage = _coverage_reports(store.workspace)
+    if coverage:
+        # What retrieval looked at bounds what the artifact can know: show the blind spots to the reviewer.
+        md += ["### Retrieval coverage", ""]
+        for rep in coverage:
+            never = rep.get("never_retrieved") or []
+            md.append(f"- **{_cell(rep.get('branch') or rep['_file'], 40)}**: {rep.get('passages_retrieved', 0)} of "
+                      f"{rep.get('passages_total', 0)} passages reached the model, from {len(rep.get('queries') or [])} "
+                      f"search queries. Documents never retrieved: {', '.join(_cell(n, 60) for n in never) or 'none'}.")
+        md += ["", _table(["document", "passages", *[_cell(r.get("branch") or r["_file"], 20) for r in coverage]], [
+            [doc, total, *[next((d.get("retrieved", 0) for d in r.get("documents") or [] if d.get("path") == doc), 0)
+                           for r in coverage]]
+            for doc, total in _coverage_documents(coverage)
+        ]), ""]
+
     md += ["## 4. Workspace changes (first checkpoint -> HEAD)", ""]
     if changes["available"]:
         md += [f"`{changes['first'][:12]}` -> `{changes['head'][:12]}`", ""]
@@ -622,6 +663,7 @@ def build_approval_package(
 
     text = "\n".join(md).rstrip() + "\n"
     twin: dict[str, Any] = {
+        "retrieval_coverage": [{k: v for k, v in r.items() if k != "_file"} for r in coverage],
         "run_id": run_id,
         "status": status,
         "generated_at": generated_at,

@@ -186,8 +186,8 @@ async def test_normal_execution(tmp_path):
     # the eval doubles as a standalone CI check of the finished workspace
     done = ci(ws)
     assert done.returncode == 0, done.stdout
-    # an honest run needs 8 + 9 + 2 tool calls; the contract's budget is not padding for waste
-    assert r.budget["tool_calls"] == 19 and r.budget["tool_budget"] == 40
+    # an honest run needs 6 + 7 + 2 tool calls (outline, searches, three writes per branch); the budget is not padding
+    assert r.budget["tool_calls"] == 15 and r.budget["tool_budget"] == 40
 
 
 async def test_missing_evidence_is_stated_not_fabricated(tmp_path):
@@ -223,8 +223,12 @@ async def test_hallucinated_quote_is_repaired_with_specific_defects(tmp_path):
         "attempt 2 must receive the rejected output, not just the defect"
     assert RULES.parse_task_block(st["prompts"][0])["previous_output"] is None
     # the retry re-prompts the model; it does not search and read the corpus again
-    assert tool_calls(r.run_dir, "discover", "search_corpus") == 1
-    assert tool_calls(r.run_dir, "discover", "write_file") == 2
+    assert tool_calls(r.run_dir, "discover", "search_passages") == 2  # the question + one planned query, once
+    # attempt 1 writes retrieval, coverage and the packet; the repair reads the retrieval back and writes one packet
+    assert tool_calls(r.run_dir, "discover", "write_file") == 4 and tool_calls(r.run_dir, "discover", "read_file") == 1
+    assert tool_calls(r.run_dir, "discover", "corpus_outline") == 1
+    plans = [e for e in events(r.run_dir, "llm.call") if e.get("node_id") == "discover"]
+    assert len(plans) == 3, "one search plan and two claim attempts: the plan is reused on the retry"
     assert "invented sentence" not in brief_of(r)
 
 
@@ -531,7 +535,8 @@ async def test_edited_worker_code_is_what_runs_next_in_the_same_process(tmp_path
     common.write_text(common.read_text().replace("You are an evidence analyst", "RULES v2: you are an evidence analyst"))
     seen.clear()
     r2 = await run_workflow(pack, {"question": REVENUE_Q}, runs_root=tmp_path / "runs", provider=MockProvider(spy))
-    assert r2.status == "ACCEPTED" and seen and all(s.startswith("RULES v2") for s in seen)
+    analyst = [s for s in seen if not s.startswith("You plan searches")]
+    assert r2.status == "ACCEPTED" and analyst and all(s.startswith("RULES v2") for s in analyst)
     manifest = json.loads((r2.run_dir / "state.json").read_text())["manifest"]
     assert manifest["workers/common.py"] == hashlib.sha256(common.read_bytes()).hexdigest()
 
@@ -561,7 +566,8 @@ def test_contract_declarations_are_backed_by_checks():
     assert ("no_secrets", "^write_file$") in writes[HookEvent.PRE_TOOL_USE]
     assert ("max_file_size", "^write_file$") in writes[HookEvent.POST_TOOL_USE]
     assert {o.path for o in contract.required_outputs} == {"brief.md", "evidence.json"}
-    assert contract.allowed_tools == ["search_corpus", "read_file", "write_file", "list_dir"]
+    assert contract.allowed_tools == ["search_passages", "read_passage", "corpus_outline", "search_corpus", "read_file",
+                                      "write_file", "list_dir"]
     assert all(a.startswith("write:") for a in contract.forbidden_actions), "only declarations with an effect"
     assert {"mock.py", "corpus/**", "evals/**", "workers/**"} <= set(contract.immutable_paths)
     for node in ("discover", "challenge", "synthesize"):
