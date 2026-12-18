@@ -2,7 +2,7 @@
 # Workers may edit the run workspace; they can never edit this file, workflow.yaml, evals/, workers/,
 # mock.py or the bundled corpus.
 name: verified_brief
-version: 0.5.0
+version: 0.6.0
 description: >
   Answer a question from a read-only corpus with a brief built only from verbatim, whole-sentence
   quotes of the sources. Supporting and adversarial evidence are gathered in parallel; the brief is
@@ -26,7 +26,7 @@ required_outputs:
 # The tool list is the boundary: only these four tools exist for the workers, so there is no network
 # access to forbid separately. To allow the web, add fetch_url here AND set policy.network_allowlist.
 allowed_tools: [search_passages, read_passage, corpus_outline, search_corpus, read_file, write_file, list_dir,
-                note_decision, recall, remember]
+                note_decision, recall, remember, memory_feedback]
 
 # Cross-run memory. This pack remembers only which searches found cited evidence, and only for the exact
 # corpus they were learned on (the entry stops applying when any corpus file changes). Entries are

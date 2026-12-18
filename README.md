@@ -104,6 +104,15 @@ agent-forge run code_change -i task="..." -i repo=/path/to/repo      # add --hos
 agent-forge eval code_change                                         # 12 labelled cases
 ```
 
+## Learning loop
+
+Runs feed back in three ways, none of which changes a pack. Memory entries are measured: a run
+reports whether a recalled lesson made a difference, and lessons that never help are retired.
+`agent-forge replay <run>` feeds a past host-mode run's recorded answers to today's gates and says
+whether any decision is now stricter or looser, which turns real runs into a regression suite for
+gate changes. `agent-forge learn` reports first-attempt pass rates and the defects behind repairs.
+See [docs/LEARNING.md](docs/LEARNING.md).
+
 ### Use your own documents
 
 ```bash

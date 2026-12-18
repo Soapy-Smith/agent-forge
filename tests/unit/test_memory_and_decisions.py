@@ -235,7 +235,7 @@ async def test_gaps_are_recorded_as_unverified(tmp_path):
     assert r.status == "ACCEPTED"
     open_items = DecisionLog(r.run_dir).read(kinds=["unverified"])
     assert open_items and all("patent litigation" in e["statement"] for e in open_items)
-    assert r.memory == {"status": "committed", "entries": []}, "nothing was cited, so there is nothing worth remembering"
+    assert r.memory == {"status": "committed", "entries": [], "feedback": {}, "retired": []}, "nothing was cited, so there is nothing worth remembering"
 
 
 # ---- end to end: memory -------------------------------------------------------------------- #

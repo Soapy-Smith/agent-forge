@@ -41,6 +41,8 @@ from agent_forge.runtime.state import atomic_write_text, now_iso
 
 DECISION_KINDS = ("confirmed", "rejected", "unverified", "assumption", "decision")
 MEMORY_KINDS = ("fact", "lesson", "convention", "preference")
+OUTCOMES = ("helped", "no_effect")
+RETIRE_AFTER = 3  # uses without a measured effect before an entry is retired
 MAX_TEXT = 2000
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -200,6 +202,12 @@ class MemoryStore:
                         entry["origins"].append(origin)
                     self._save(scope, entries)
                     return entry
+            for entry in entries:
+                # The same lesson was measured before and never helped: it is not learned a second time.
+                if (entry.get("status") == "retired" and entry.get("kind") == kind and (entry.get("stats") or {}).get("runs")
+                        and not (entry.get("stats") or {}).get("helped") and _norm(entry.get("text", "")) == _norm(text)
+                        and (entry.get("valid_while") or {}) == (valid_while or {})):
+                    return entry
             entry = {
                 "id": "M-" + uuid.uuid4().hex[:10], "scope": scope, "kind": kind, "text": text, "data": data or {},
                 "origin": origin, "created_at": now.isoformat(timespec="seconds"), "expires_at": expires,
@@ -253,6 +261,39 @@ class MemoryStore:
                 if hit:
                     self._save(scope, entries)
 
+    def record_outcomes(self, run_id: str, outcomes: dict[str, dict[str, Any]], *, retire_after: int = RETIRE_AFTER) -> dict[str, Any]:
+        """Book what an accepted run measured about the entries it used: {entry id: {outcome, evidence}}.
+
+        ``helped`` / ``no_effect`` are counted per entry (once per run). An entry that was used
+        ``retire_after`` times and never helped is retired: memory that does not earn its place goes.
+        Returns {"recorded": [ids], "retired": [ids]}.
+        """
+        recorded, retired = [], []
+        for scope in self.scopes():
+            with _file_lock(self._path(scope)):
+                entries = self._load(scope)
+                changed = False
+                for entry in entries:
+                    got = outcomes.get(str(entry.get("id")))
+                    if not got or got.get("outcome") not in OUTCOMES:
+                        continue
+                    stats = entry.setdefault("stats", {"helped": 0, "no_effect": 0, "runs": []})
+                    if any(r.get("run_id") == run_id for r in stats["runs"]):
+                        continue  # a run counts once, however often it is settled
+                    stats[got["outcome"]] = int(stats.get(got["outcome"]) or 0) + 1
+                    stats["runs"] = [*stats["runs"], {"run_id": run_id, "outcome": got["outcome"], "at": now_iso(),
+                                                      "evidence": str(got.get("evidence") or "")[:300]}][-20:]
+                    recorded.append(entry["id"])
+                    changed = True
+                    if (entry.get("status") == "active" and not stats["helped"] and retire_after > 0
+                            and stats["no_effect"] >= retire_after):
+                        entry.update(status="retired", retired_at=now_iso(),
+                                     retired_reason=f"used {stats['no_effect']} times without a measured effect")
+                        retired.append(entry["id"])
+                if changed:
+                    self._save(scope, entries)
+        return {"recorded": recorded, "retired": retired}
+
     # ---- reading ----------------------------------------------------------- #
 
     @staticmethod
@@ -296,14 +337,54 @@ class MemoryStore:
                 words = set(tokenize(entry.get("text", "") + " " + json.dumps(entry.get("data") or {}, default=str)))
                 overlap = len(terms & words) / (len(terms) or 1)
                 if overlap > 0 or not terms:
-                    scored.append((overlap, str(entry.get("created_at")), entry))
-        scored.sort(key=lambda s: (-s[0], s[1]), reverse=False)
-        return [e for _, _, e in scored[:limit]]
+                    scored.append((overlap, helped_rate(entry), str(entry.get("created_at")), entry))
+        # best match first; among equal matches, the entry that has measurably helped more often
+        scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
+        return [e for *_, e in scored[:limit]]
 
 
 # --------------------------------------------------------------------------- #
 # proposals: what a run would like remembered, held until the run is accepted
 # --------------------------------------------------------------------------- #
+
+
+def helped_rate(entry: dict[str, Any]) -> float:
+    """Share of measured uses in which the entry helped; 0.5 while nothing was measured (no prior either way)."""
+    stats = entry.get("stats") or {}
+    helped, none = int(stats.get("helped") or 0), int(stats.get("no_effect") or 0)
+    return helped / (helped + none) if helped + none else 0.5
+
+
+class Feedback:
+    """<run_dir>/memory_feedback.jsonl: what a run measured about the memory entries it used.
+
+    Like a proposal, it is only booked if the run is accepted: a failed run teaches nothing, in
+    either direction.
+    """
+
+    def __init__(self, run_dir: Path):
+        self.path = Path(run_dir) / "memory_feedback.jsonl"
+
+    def report(self, entry_id: str, outcome: str, *, evidence: str = "", node_id: str = "", attempt: int = 0) -> dict[str, Any]:
+        if outcome not in OUTCOMES:
+            raise ValueError(f"outcome must be one of {', '.join(OUTCOMES)}")
+        row = {"id": str(entry_id), "outcome": outcome, "evidence": str(evidence)[:300], "node_id": node_id,
+               "attempt": attempt, "ts": now_iso()}
+        with _file_lock(self.path), open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+        return row
+
+    def merged(self, accepted_nodes: set[str] | None = None) -> dict[str, dict[str, Any]]:
+        """One outcome per entry: the latest report of each node, and "helped" wins if any node saw help."""
+        latest: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in _read_jsonl(self.path):
+            if accepted_nodes is None or not row.get("node_id") or row["node_id"] in accepted_nodes:
+                latest[(str(row.get("node_id")), str(row.get("id")))] = row
+        out: dict[str, dict[str, Any]] = {}
+        for (_, entry_id), row in latest.items():
+            if entry_id not in out or row["outcome"] == "helped":
+                out[entry_id] = row
+        return out
 
 
 def corpus_fingerprint(documents: dict[str, dict[str, Any]]) -> str:
@@ -366,7 +447,10 @@ class Proposals:
                 ttl_days=prop.get("ttl_days"), valid_while=prop.get("valid_while"),
                 origin={**origin, "node_id": prop.get("node_id", ""), "attempt": prop.get("attempt", 0)},
             )
-            committed.append(entry)
+            if entry.get("status") == "active":
+                committed.append(entry)
+            else:
+                dropped.append(prop["key"])  # already tried and retired for having no effect
         atomic_write_text(self.done_path, json.dumps(
             {"status": "committed", "at": now_iso(), "entries": [e["id"] for e in committed], "dropped": dropped,
              "store": str(store.root)}, indent=2))
@@ -399,13 +483,22 @@ def settle_run_memory(run_dir: Path, state: dict[str, Any], status: str, tracer:
     if status in ("ACCEPTED", "APPROVED"):
         accepted = {nid for nid, rec in (state.get("nodes") or {}).items()
                     if rec.get("loop_state") == "ACCEPTED" or (rec.get("kind") == "script" and rec.get("status") == "ACCEPTED")}
-        entries = proposals.commit(MemoryStore(Path(info["root"])), accepted_nodes=accepted, origin={
+        store = MemoryStore(Path(info["root"]))
+        entries = proposals.commit(store, accepted_nodes=accepted, origin={
             "run_id": state.get("run_id"), "workflow": state.get("workflow"), "workflow_version": state.get("workflow_version"),
             "workspace_head": state.get("workspace_head"), "status": status,
         })
         if tracer is not None and entries:
             tracer.emit("memory.committed", ids=[e["id"] for e in entries], scopes=sorted({e["scope"] for e in entries}))
-        return {"status": "committed", "entries": [e["id"] for e in entries]}
+        # what this run measured about the entries it used (booked once per run; never for a failed run)
+        measured = Feedback(run_dir).merged(accepted)
+        booked = store.record_outcomes(str(state.get("run_id")), measured) if measured else {"recorded": [], "retired": []}
+        if tracer is not None and booked["recorded"]:
+            tracer.emit("memory.feedback", outcomes={i: measured[i]["outcome"] for i in booked["recorded"]},
+                        retired=booked["retired"])
+        prior = proposals.outcome() or {}
+        return {"status": "committed", "entries": [e["id"] for e in entries] or list(prior.get("entries") or []),
+                "feedback": {i: m["outcome"] for i, m in measured.items()}, "retired": booked["retired"]}
     dropped = proposals.discard(f"run ended {status}")
     if tracer is not None and dropped:
         tracer.emit("memory.discarded", count=dropped, reason=f"run ended {status}")
@@ -463,6 +556,7 @@ def register_memory_tools(harness: Any, *, decisions: DecisionLog, proposals: Pr
 
     read_scopes = [scopes[s] for s in getattr(spec, "read", []) if s in scopes]
     write_scopes = {s: scopes[s] for s in getattr(spec, "write", []) if s in scopes}
+    feedback = Feedback(decisions.path.parent)
 
     def recall(args: dict[str, Any]) -> list[dict[str, Any]]:
         who = current_call()
@@ -502,6 +596,28 @@ def register_memory_tools(harness: Any, *, decisions: DecisionLog, proposals: Pr
         return {"status": "proposed", "key": prop["key"], "scope": prop["scope"],
                 "note": "kept only if this run is accepted"}
 
+    def memory_feedback(args: dict[str, Any]) -> dict[str, Any]:
+        who = current_call()
+        if store is None or not read_scopes:
+            return {"status": "off", "recorded": 0}
+        known = {e["id"] for e in store.list(read_scopes, include_inactive=True)}
+        rows = []
+        for item in args["entries"]:
+            if item["id"] not in known:
+                raise ToolError("MEMORY_UNKNOWN_ENTRY", f"'{item['id']}' is not a memory entry this workflow can read",
+                                "Report only on entries that `recall` returned.", location=str(item["id"]))
+            rows.append(feedback.report(item["id"], item["outcome"], evidence=item.get("evidence", ""),
+                                        node_id=str(who.get("node_id") or ""), attempt=int(who.get("attempt") or 0)))
+        return {"status": "recorded", "recorded": len(rows), "note": "booked only if this run is accepted"}
+
+    harness.register(Tool(
+        "memory_feedback",
+        "Report, for memory entries this run recalled, whether using them made a measurable difference (helped) or "
+        "not (no_effect). Booked only if the run is accepted. Entries that never help are retired.",
+        _obj({"entries": {"type": "array", "minItems": 1, "maxItems": 50, "items": _obj(
+            {"id": {"type": "string"}, "outcome": {"type": "string", "enum": list(OUTCOMES)},
+             "evidence": {"type": "string", "maxLength": 300}}, ["id", "outcome"])}}, ["entries"]),
+        memory_feedback))
     harness.register(Tool(
         "recall",
         "Search the cross-run memory this workflow may read. Returns entries that are still valid (not expired, and "

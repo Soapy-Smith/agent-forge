@@ -194,21 +194,26 @@ async def load_retrieval(ctx: WorkerContext, branch: str, question: str) -> tupl
         return None
 
 
-async def recall_queries(ctx: WorkerContext, question: str, branch: str) -> tuple[list[str], list[str]]:
-    """(queries, memory ids): searches that found cited evidence for a similar question on this exact corpus
+async def recall_queries(ctx: WorkerContext, question: str, branch: str) -> tuple[list[str], dict[str, list[str]]]:
+    """(queries, {memory id: its queries}): searches that found cited evidence for a similar question on this exact corpus
     in an earlier accepted run. Memory is scoped to the corpus fingerprint, so it never outlives the corpus."""
     found = await call(ctx, "recall", {"query": question, "kinds": ["lesson"], "limit": 3}, required=False) or []
     queries: list[str] = []
-    ids: list[str] = []
+    by_entry: dict[str, list[str]] = {}
     for entry in found:
         data = entry.get("data") or {}
         if data.get("branch") not in (None, branch):
             continue
-        ids.append(str(entry.get("id")))
+        mine = by_entry.setdefault(str(entry.get("id")), [])
         for q in data.get("queries") or []:
-            if isinstance(q, str) and q.strip() and q.lower() not in {x.lower() for x in queries}:
-                queries.append(q.strip()[:120])
-    return queries[:MAX_REMEMBERED_QUERIES], ids
+            if isinstance(q, str) and q.strip():
+                q = q.strip()[:120]
+                mine.append(q)
+                if q.lower() not in {x.lower() for x in queries}:
+                    queries.append(q)
+    queries = queries[:MAX_REMEMBERED_QUERIES]
+    # an entry is only on trial for the queries of it that were actually run
+    return queries, {i: [q for q in qs if q in queries] for i, qs in by_entry.items()}
 
 
 async def plan_queries(ctx: WorkerContext, branch: str, question: str, base: list[str],
@@ -400,9 +405,11 @@ async def gather_evidence(ctx: WorkerContext, *, branch: str, queries: list[str]
     if saved is not None:
         queries, retrieved, record = saved
         hits, passage_ids = record.get("hits") or {}, record.get("passage_ids") or {}
+        memory_queries = record.get("memory_queries") or {}
     else:
         outline = await call(ctx, "corpus_outline", {})
-        remembered, memory_ids = await recall_queries(ctx, question, branch)
+        remembered, memory_queries = await recall_queries(ctx, question, branch)
+        memory_ids = sorted(memory_queries)
         base = list(queries) + [q for q in remembered if q.lower() not in {x.lower() for x in queries}]
         queries, planned = await plan_queries(ctx, branch, question, base, outline)
         retrieved = await retrieve(ctx, queries)
@@ -410,7 +417,7 @@ async def gather_evidence(ctx: WorkerContext, *, branch: str, queries: list[str]
         hits, passage_ids = _QUERY_HITS.get(key, {}), _PASSAGE_IDS.get(key, {})
         await write_json(ctx, retrieval_path(branch), {
             "question": question, "base": base, "remembered": remembered, "memory_ids": memory_ids,
-            "planned": planned, "queries": queries, "hits": hits, "passage_ids": passage_ids,
+            "memory_queries": memory_queries, "planned": planned, "queries": queries, "hits": hits, "passage_ids": passage_ids,
             "sources": [s.model_dump(mode="json") for s in retrieved],
         })
         await write_coverage(ctx, branch, queries, retrieved, outline)
@@ -434,7 +441,30 @@ async def gather_evidence(ctx: WorkerContext, *, branch: str, queries: list[str]
     })
     await write_json(ctx, artifact, packet.model_dump(mode="json"))
     await remember_searches(ctx, branch, question, packet, queries, hits, passage_ids)
+    await report_memory_effect(ctx, packet, queries, hits, passage_ids, memory_queries)
     return packet
+
+
+async def report_memory_effect(ctx: WorkerContext, packet: EvidencePacket, queries: list[str], hits: dict[str, list[str]],
+                               passage_ids: dict[str, str], memory_queries: dict[str, list[str]]) -> None:
+    """Measure, for each memory entry this branch used, whether it made a difference.
+
+    "Helped" has one meaning here, and it is computed, not judged: a remembered search retrieved a
+    passage that a claim cites and that no other search of this run retrieved. Anything less is
+    "no_effect". The runtime books it only if the run is accepted, and retires entries that never help.
+    """
+    if not memory_queries:
+        return
+    cited = {passage_ids[sid] for c in packet.claims for sid in c.source_ids if sid in passage_ids}
+    remembered = {q for qs in memory_queries.values() for q in qs}
+    elsewhere = {p for q in queries if q not in remembered for p in hits.get(q) or []}
+    entries = []
+    for entry_id, qs in memory_queries.items():
+        unique = sorted((cited & {p for q in qs for p in hits.get(q) or []}) - elsewhere)
+        entries.append({"id": entry_id, "outcome": "helped" if unique else "no_effect",
+                        "evidence": (f"only its searches retrieved cited passage(s) {', '.join(unique[:3])}" if unique
+                                     else "no cited passage came from its searches alone")})
+    await call(ctx, "memory_feedback", {"entries": entries}, required=False)
 
 
 def _rejected_claims(ctx: WorkerContext) -> list[dict[str, Any]]:
@@ -479,7 +509,8 @@ async def remember_searches(ctx: WorkerContext, branch: str, question: str, pack
     exact corpus. The gaps the model reported go into the decision record as unverified.
     """
     cited = {passage_ids[sid] for c in packet.claims for sid in c.source_ids if sid in passage_ids}
-    effective = [q for q in queries if q != question and cited & set(hits.get(q) or [])]
+    # a search that is the question itself (or the branch's fixed query built from it) is not a lesson
+    effective = [q for q in queries if not q.startswith(question[:120]) and cited & set(hits.get(q) or [])]
     if effective:
         urls = sorted({s.url for s in packet.sources if passage_ids.get(s.id) in cited})
         await call(ctx, "remember", {

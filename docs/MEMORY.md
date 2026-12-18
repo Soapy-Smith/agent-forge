@@ -82,5 +82,6 @@ passages that pass it.
   not be found.
 - The corpus fingerprint is all-or-nothing: one edited document retires every lesson for that corpus,
   including lessons about untouched documents.
-- Nothing measures yet whether a recalled entry made the result better. That is roadmap phase 6.
+- Whether a recalled entry helped is measured, in a narrow sense, and entries that never help are
+  retired: see [LEARNING.md](LEARNING.md).
 - Memory is local files with a lock; it is not built for several machines sharing one store.

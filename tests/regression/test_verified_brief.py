@@ -570,7 +570,7 @@ def test_contract_declarations_are_backed_by_checks():
     assert ("max_file_size", "^write_file$") in writes[HookEvent.POST_TOOL_USE]
     assert {o.path for o in contract.required_outputs} == {"brief.md", "evidence.json"}
     assert contract.allowed_tools == ["search_passages", "read_passage", "corpus_outline", "search_corpus", "read_file",
-                                      "write_file", "list_dir", "note_decision", "recall", "remember"]
+                                      "write_file", "list_dir", "note_decision", "recall", "remember", "memory_feedback"]
     assert all(a.startswith("write:") for a in contract.forbidden_actions), "only declarations with an effect"
     assert {"mock.py", "corpus/**", "evals/**", "workers/**"} <= set(contract.immutable_paths)
     for node in ("discover", "challenge", "synthesize"):

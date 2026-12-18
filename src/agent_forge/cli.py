@@ -21,6 +21,7 @@ import shlex
 import shutil
 import sys
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,7 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
-from agent_forge.runtime import audit, evalsuite, team
+from agent_forge.runtime import audit, evalsuite, learn, team
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime import memory as memory_mod
@@ -67,7 +68,7 @@ STATUS_STYLE = {
     "INTERRUPTED": "yellow",
 }
 BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "search_passages", "read_passage",
-                      "corpus_outline", "fetch_url", "note_decision", "recall", "remember"}
+                      "corpus_outline", "fetch_url", "note_decision", "recall", "remember", "memory_feedback"}
 # Standard key variable per LiteLLM vendor prefix, used only to report "set / not set".
 VENDOR_KEY_ENV = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
@@ -625,12 +626,14 @@ def memory_list(
         out.print(f"no memory entries in {store.root}", soft_wrap=True)
         return
     table = Table(box=None, pad_edge=False)
-    for col in ("id", "scope", "kind", "status", "from run", "expires", "uses", "text"):
+    for col in ("id", "scope", "kind", "status", "from run", "expires", "recalled", "helped", "no effect", "text"):
         table.add_column(col, overflow="fold")
     for e in entries:
         status = e.get("status") if e.get("usable") else (e.get("unusable_because") or e.get("status"))
+        stats = e.get("stats") or {}
         table.add_row(e["id"], e["scope"], e["kind"], str(status), str((e.get("origin") or {}).get("run_id")),
-                      str(e.get("expires_at") or "never")[:10], str(e.get("uses") or 0), escape(e["text"][:140]))
+                      str(e.get("expires_at") or "never")[:10], str(e.get("uses") or 0), str(stats.get("helped", "-")),
+                      str(stats.get("no_effect", "-")), escape(e["text"][:140]))
     out.print(table)
 
 
@@ -1253,6 +1256,94 @@ def checkpoint(
         store.trace_path, progress=not (as_json or quiet),
     )
     _finish(result, contract, as_json)
+
+
+@app.command()
+@_guard
+def replay(
+    run_id: str = typer.Argument(None, metavar="[RUN_ID]", help="A run made in host mode. Omit with --all."),
+    every: bool = typer.Option(False, "--all", help="Replay every run under the runs root that has recorded answers."),
+    workflow: Path = typer.Option(None, "--workflow", help="Replay against this pack directory instead of the one the run used."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+) -> None:
+    """Feed a past run's recorded model answers to the workflow as it is now and compare the verdicts.
+
+    Use it before and after changing a gate: "same" means today's gates decide the recorded answers as
+    before, "stricter" / "looser" mean an answer that was accepted then is rejected now, or the reverse (the
+    defect codes show whether that is a fix or a regression), "diverged" means the runs took
+    different paths and cannot be compared. Replays are new
+    runs under <runs-root>/_replays with memory off; the original run is not touched. Exit code 6 if
+    any decision changed."""
+    root = _runs_root(runs_root)
+    if every == bool(run_id):
+        raise CliError("give a RUN_ID or --all (not both)")
+    if every:
+        sources = [d for d in sorted(root.iterdir()) if not d.name.startswith("_") and learn.replayable(d)] if root.is_dir() else []
+        if not sources:
+            raise CliError(f"no run under {root} has recorded model answers (only host-mode runs do)")
+    else:
+        sources = [_open_run(run_id, runs_root).run_dir]
+    results = []
+    for src in sources:
+        try:
+            results.append(asyncio.run(learn.replay_run(src, root / "_replays", workflow=workflow)))
+        except learn.LearnError as exc:
+            if not every:
+                raise CliError(str(exc)) from exc
+            results.append({"source_run": src.name, "verdict": "error", "error": str(exc)})
+    if as_json:
+        _json_out({"replays": results})
+    else:
+        table = Table(box=None, pad_edge=False)
+        for col in ("run", "then", "now", "verdict", "answers used", "detail"):
+            table.add_column(col, overflow="fold")
+        for r in results:
+            if r["verdict"] == "error":
+                table.add_row(r["source_run"], "-", "-", "error", "-", escape(r["error"]))
+                continue
+            detail = []
+            for c in r["attempt_changes"]:
+                detail.append(f"{c['node']} attempt {c['attempt']}: {c['then']} -> {c['now']}"
+                              + (f" ({', '.join(c['codes_now'] or c['codes_then'])})" if c["codes_now"] or c["codes_then"] else ""))
+            if r["diverged"] and not r["attempt_changes"]:
+                detail.append(f"stopped at {r['diverged']['at']}: {r['diverged']['why']}")
+            if r["new_defect_codes"]:
+                detail.append("new: " + ", ".join(r["new_defect_codes"]))
+            if r["gone_defect_codes"]:
+                detail.append("gone: " + ", ".join(r["gone_defect_codes"]))
+            if r["prompts_changed"]:
+                detail.append(f"{len(r['prompts_changed'])} prompt(s) differ")
+            table.add_row(r["source_run"], f"{r['original']['status']} (v{r['original']['workflow_version']})",
+                          f"{r['replay']['status']} (v{r['replay']['workflow_version']})", r["verdict"],
+                          f"{r['answers_used']} of {r['answers_recorded']}", escape("; ".join(detail) or "-"))
+        out.print(table)
+        counts = Counter(r["verdict"] for r in results)
+        out.print("  ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    if any(r["verdict"] not in ("same", "diverged", "error") for r in results):
+        _exit(EXIT_EVAL_FAILED)
+
+
+@app.command("learn")
+@_guard
+def learn_cmd(
+    workflow: str = typer.Option(None, "--workflow", help="Only runs of this workflow."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    memory_root: Path = typer.Option(None, "--memory-root", help="Memory store (default: <runs-root>/_memory)."),
+    out_file: Path = typer.Option(None, "--out", help="Also write the report as markdown to this file."),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as JSON."),
+) -> None:
+    """Report what past runs show: first-attempt pass rates, the defects behind repairs, review and memory effect.
+
+    Read-only. It changes no pack, gate or prompt; it tells you where to look."""
+    report = learn.learn_report(_runs_root(runs_root), workflow=workflow, memory_root=memory_root)
+    text = learn.render_report(report)
+    if out_file:
+        out_file.write_text(text, encoding="utf-8")
+    if as_json:
+        _json_out(report)
+    else:
+        out.print(text, markup=False, highlight=False)
 
 
 @app.command("verify-trace")
