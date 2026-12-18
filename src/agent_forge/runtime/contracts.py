@@ -405,6 +405,39 @@ def load_workflow(workflow_dir: Path) -> WorkflowSpec:
                 raise ContractError(
                     f"{path}: field 'nodes.{i}.depends_on': node '{node.id}' depends on unknown node '{dep}'"
                 )
+    final = wf.final_node or wf.nodes[-1].id
+    by_id = {n.id: n for n in wf.nodes}
+    for i, node in enumerate(wf.nodes):
+        where = f"{path}: field 'nodes.{i}"
+        if node.max_review_rounds < 0:
+            raise ContractError(f"{where}.max_review_rounds': must be >= 0, got {node.max_review_rounds}")
+        if node.kind != "review":
+            if node.reviews:
+                raise ContractError(f"{where}.reviews': only a node with kind 'review' may list nodes to review")
+        else:
+            if not node.reviews:
+                raise ContractError(f"{where}.reviews': a review node must name the node(s) it reviews")
+            for target in node.reviews:
+                if target not in by_id or target == node.id:
+                    raise ContractError(f"{where}.reviews': '{target}' is not another node of this workflow")
+                if by_id[target].kind != "bounded":
+                    raise ContractError(
+                        f"{where}.reviews': '{target}' is a {by_id[target].kind} node; only bounded nodes can be "
+                        "reviewed, because a finding sends the work back into that node's repair loop")
+                if by_id[target].role == node.role:
+                    raise ContractError(
+                        f"{where}.role': reviewer '{node.id}' has the same model role ('{node.role}') as '{target}', "
+                        "the node it reviews. A reviewer must run under a different role than the author.")
+            if sorted(set(node.depends_on)) != sorted(set(node.reviews)):
+                raise ContractError(
+                    f"{where}.depends_on': a review node sees only what it reviews, so depends_on must list exactly "
+                    f"the reviewed nodes ({', '.join(node.reviews)})")
+            if node.input_keys is None:
+                node.input_keys = []  # clean context: no run input reaches a reviewer unless it is declared
+        if node.checkpoint and node.id == final:
+            raise ContractError(
+                f"{where}.checkpoint': '{node.id}' is the final node; to require sign-off on the finished run set "
+                "approval.required in contract.yaml instead")
     cycle = _find_cycle({n.id: list(n.depends_on) for n in wf.nodes})
     if cycle:
         raise ContractError(f"{path}: field 'nodes': dependency cycle: {' -> '.join(cycle)}")

@@ -235,6 +235,19 @@ budgets, trace integrity result (`verify_trace`), immutable-file manifest hashes
 explicit decision block (how to approve/reject via CLI). `record_decision` writes
 `decision.json`, updates state (`status` APPROVED/REJECTED) and emits `approval.decision`.
 
+## Team harness - `runtime/team.py`
+
+Delegation briefs, review nodes and checkpoints sit on top of layers 4 to 6; the graph layer is
+unchanged. A review node is a bounded node whose accepted output may carry blocking findings: the
+node then reports `blocked` to the graph (nothing downstream runs), and the engine re-opens the
+reviewed nodes with the findings as defects (`reopen_for_rework`) and runs the graph again, at most
+`max_review_rounds` times. The loop marks such a round with `rework` in the node record: the output
+the reviewer objected to no longer counts as the best attempt, and the findings are handed to every
+gate of the round. A checkpoint is a guard in front of every dependent node: it checks that
+`state.checkpoints[node]` holds an approval for the node's current `output_hash`. Trace events:
+`node.brief`, `review.independence`, `review.verdict`, `review.rework`, `review.unresolved`,
+`checkpoint.waiting`, `checkpoint.decision`. See [TEAM.md](TEAM.md).
+
 ## Trace event vocabulary (trace.jsonl)
 
 `run.start`, `contract.loaded`, `llm.call`, `tool.requested`, `tool.result`, `gate.verdict`,

@@ -394,7 +394,7 @@ def settle_run_memory(run_dir: Path, state: dict[str, Any], status: str, tracer:
     proposals = Proposals(run_dir)
     if not info.get("root"):
         return {"status": "off", "entries": []}
-    if status in ("AWAITING_APPROVAL", "AWAITING_MODEL", "RUNNING"):
+    if status in ("AWAITING_APPROVAL", "AWAITING_MODEL", "AWAITING_CHECKPOINT", "RUNNING"):
         return {"status": "pending", "entries": [], "pending": len(proposals.pending())}
     if status in ("ACCEPTED", "APPROVED"):
         accepted = {nid for nid, rec in (state.get("nodes") or {}).items()

@@ -75,3 +75,30 @@ cases:
     inputs: {question: "What was Northwind Robotics revenue in FY2025?"}
     responder_factory: responders.py:triumphant_synthesis_always
     should_accept: false
+
+  # ---- team harness: clean-context review and rework -------------------------------------------- #
+  - id: dropped_qualifier_once
+    description: A claim loses the word "restated" but passes every evidence check; the reviewer must send it back.
+    inputs: {question: "What was Northwind Robotics revenue in FY2025?"}
+    responder_factory: responders.py:drop_qualifier_once
+    should_accept: true
+    expect:
+      artifact_contains: {brief.md: ["restated FY2025 revenue"]}
+
+  - id: dropped_qualifier_always
+    description: The author never restores the dropped word; the run must not be accepted.
+    inputs: {question: "What was Northwind Robotics revenue in FY2025?"}
+    responder_factory: responders.py:drop_qualifier_always
+    should_accept: false
+
+  - id: rubber_stamp_reviewer_always
+    description: The reviewer approves a claim that dropped a qualifier; its own gate must refuse the review.
+    inputs: {question: "What was Northwind Robotics revenue in FY2025?"}
+    responder_factory: responders.py:rubber_stamp_reviewer_always
+    should_accept: false
+
+  - id: reviewer_invents_finding_once
+    description: The reviewer objects with words that are in no quote; good work must not be blocked by it.
+    inputs: {question: "What was Northwind Robotics revenue in FY2025?"}
+    responder_factory: responders.py:reviewer_invents_finding_once
+    should_accept: true

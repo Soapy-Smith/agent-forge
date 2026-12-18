@@ -3,7 +3,7 @@
     agent-forge run verified_brief --input question="..."
     agent-forge inspect <run_id> / resume <run_id> / approve <run_id> --reviewer NAME
 
-Exit codes: 0 = ACCEPTED / AWAITING_APPROVAL, 2 = BLOCKED, 3 = EXHAUSTED, 4 = FAILED,
+Exit codes: 0 = ACCEPTED / AWAITING_APPROVAL, 2 = BLOCKED, 3 = EXHAUSTED, 4 = FAILED, 7 = AWAITING_CHECKPOINT,
 1 = usage or configuration error (bad arguments, invalid contract, unknown run, refused
 resume or approval...), 130 = interrupted (Ctrl-C; the run can be resumed).
 """
@@ -32,7 +32,7 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
-from agent_forge.runtime import audit, evalsuite
+from agent_forge.runtime import audit, evalsuite, team
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime import memory as memory_mod
@@ -54,14 +54,15 @@ from agent_forge.runtime.types import Contract, HookEvent, WorkflowSpec
 EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
 EXIT_EVAL_FAILED = 6  # `eval`: a case ended the wrong way, or the suite regressed against the baseline
 EXIT_AWAITING_MODEL = 5  # host mode: the run is paused until the host assistant answers its requests
+EXIT_AWAITING_CHECKPOINT = 7  # the run is paused until a human decides on a checkpoint
 STATUS_EXIT = {
     "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
     "BLOCKED": EXIT_BLOCKED, "EXHAUSTED": EXIT_EXHAUSTED, "FAILED": EXIT_FAILED, "REJECTED": EXIT_FAILED,
-    "AWAITING_MODEL": EXIT_AWAITING_MODEL,
+    "AWAITING_MODEL": EXIT_AWAITING_MODEL, "AWAITING_CHECKPOINT": EXIT_AWAITING_CHECKPOINT,
 }
 STATUS_STYLE = {
     "ACCEPTED": "green", "APPROVED": "bold green", "AWAITING_APPROVAL": "yellow", "RUNNING": "cyan",
-    "AWAITING_MODEL": "yellow",
+    "AWAITING_MODEL": "yellow", "AWAITING_CHECKPOINT": "yellow", "CHANGES_REQUESTED": "yellow",
     "BLOCKED": "red", "EXHAUSTED": "red", "FAILED": "bold red", "REJECTED": "bold red", "SKIPPED": "dim",
     "INTERRUPTED": "yellow",
 }
@@ -431,6 +432,9 @@ def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
 def _next_steps(status: str, run_id: str) -> list[str]:
     if status == "AWAITING_APPROVAL":
         return [f"review the approval package, then: agent-forge approve {run_id} --reviewer <name>  (or --reject)"]
+    if status == "AWAITING_CHECKPOINT":
+        return ["the run is paused at a checkpoint: read the top of the approval package, then:",
+                f"agent-forge checkpoint {run_id} --reviewer <name>   (the run continues; --reject ends it)"]
     if status == "AWAITING_MODEL":
         return ["read each request file (messages + json_schema) and write the JSON answer to a file, then:",
                 f"agent-forge answer {run_id} <request_id> <answer.json>   (the run continues once every request is answered)"]
@@ -1191,6 +1195,64 @@ def approve(
     for b in soft:
         out.print(f"[yellow]override:[/] {escape(b['message'])}", soft_wrap=True)
     out.print(f"decision record: {store.run_dir / 'decision.json'}", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def checkpoint(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run that is paused at a checkpoint."),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who is making the decision (recorded in the audit trail)."),
+    node: str = typer.Option(None, "--node", help="Which checkpoint, when several are waiting."),
+    reject: bool = typer.Option(False, "--reject", help="Reject: the run ends as REJECTED."),
+    note: str = typer.Option("", "--note", help="Free-text note stored with the decision."),
+    no_continue: bool = typer.Option(False, "--no-continue", help="Record the approval but do not continue the run now."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress output."),
+) -> None:
+    """Decide on a mid-run checkpoint (approve, or --reject). Deliberately CLI-only.
+
+    A workflow node marked `checkpoint: true` stops the run once its output passed the gates: nothing
+    that depends on it runs until a human approves that exact output. Approving continues the run;
+    rejecting ends it. This is not the final sign-off: a contract with approval.required still ends
+    in AWAITING_APPROVAL afterwards."""
+    store = _open_run(run_id, runs_root)
+    if not reviewer.strip():
+        raise CliError("--reviewer must not be empty")
+    decision = "rejected" if reject else "approved"
+    target, problems = audit.checkpoint_blockers(store, node, decision)
+    if problems or target is None:
+        raise CliError(f"refusing to record '{decision}' at a checkpoint of run {run_id}:\n"
+                       + "\n".join(f"  - {m}" for m in problems))
+    entry = team.record_checkpoint(store, target, decision, reviewer.strip(), note)
+    if reject:
+        from agent_forge.runtime.memory import settle_run_memory
+
+        settle_run_memory(store.run_dir, store.load_state(), "REJECTED", store.tracer)
+        store.stamp()
+        if as_json:
+            _json_out({"run_id": run_id, "status": "REJECTED", "checkpoint": entry})
+        else:
+            out.print(f"run {run_id}: checkpoint {target} {_status_text('REJECTED')} by {escape(reviewer.strip())}")
+        _exit(EXIT_FAILED)
+    store.stamp()
+    if no_continue:
+        if as_json:
+            _json_out({"run_id": run_id, "status": "AWAITING_CHECKPOINT", "checkpoint": entry})
+        else:
+            out.print(f"run {run_id}: checkpoint {target} approved by {escape(reviewer.strip())}; "
+                      f"continue with: agent-forge resume {run_id}")
+        return
+    state = store.load_state()
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    if not as_json:
+        err.print(f"[bold]{state.get('workflow', '?')}[/]  checkpoint {target} approved by "
+                  f"{escape(reviewer.strip())}, continuing run {run_id}")
+    result = _execute(
+        lambda: engine.resume_run(run_id, runs_root=store.run_dir.parent, retry_blocked=False),
+        store.trace_path, progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
 
 
 @app.command("verify-trace")

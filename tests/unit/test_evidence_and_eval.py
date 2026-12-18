@@ -179,7 +179,10 @@ async def test_bundled_suite_has_no_false_accepts_or_rejects(tmp_path):
     assert by["hallucinated_quote_always"]["outcome"] == "true_reject" and "QUOTE_NOT_IN_SOURCE" in by["hallucinated_quote_always"]["defects"]
     assert by["hallucinated_quote_once"]["outcome"] == "true_accept" and by["hallucinated_quote_once"]["repairs"] == 1
     assert by["malformed_json_once"]["repairs"] == 0, "a malformed reply is repaired by the adapter, not by a loop attempt"
-    assert s["good_needing_repair"] == s["repaired_then_accepted"] == 2
+    assert s["good_needing_repair"] == s["repaired_then_accepted"] == 4
+    assert by["dropped_qualifier_once"]["outcome"] == "true_accept", "the reviewer sent the claim back and it was fixed"
+    assert by["rubber_stamp_reviewer_always"]["outcome"] == "true_reject"
+    assert "REVIEW_MISSED_QUALIFIER" in by["rubber_stamp_reviewer_always"]["defects"]
     assert s["tool_calls_per_accepted"] > by["single_fact"]["tool_calls"], "failed work is charged to the accepted results"
     assert json.loads((tmp_path / "rep/report.json").read_text())["summary"] == s
 

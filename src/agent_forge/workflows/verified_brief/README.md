@@ -57,6 +57,16 @@ search plan; `evidence/<branch>.retrieval.json` shows which (`remembered`, `memo
 never remembered, only searches, so nothing skips the quote check. Inside a run, a repair request
 lists the quotes the gate already rejected. Details: `docs/MEMORY.md`.
 
+## The fidelity review
+
+Between the evidence branches and the brief sits a `review` node. It sees only pairs of claim and
+quote, for the claims that shorten their quote, and answers one question per pair: does the claim
+still say what the quote says? A "distorts" verdict must name the left-out words; the review gate
+checks them against the quote, and it refuses a review that waves through a claim which dropped a
+listed qualifying word. The claim then goes back to the branch that wrote it, whose gate does not
+pass the rework until the words are restored. One rework round is allowed. Details and limits:
+`docs/TEAM.md`.
+
 ## Measuring the pack
 
 `agent-forge eval verified_brief` runs `eval_suite/suite.yaml`: eleven cases, each labelled with

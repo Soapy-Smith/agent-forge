@@ -38,6 +38,16 @@ my_pack/
    version and a hash of every immutable file are recorded in each run's `state.json` and
    approval package, so a reviewer knows exactly which rules judged the artifact.
 
+## Briefs, review nodes and checkpoints (optional)
+
+- Give a node a `brief:` when its worker prompts a model: the worker gets it as `ctx.extra["brief"]`.
+- Add a `kind: review` node for a judgement your gates cannot make in code. Gate the reviewer too:
+  check in its PreStop gate that every finding points at something that is really there. In the
+  reviewed node's gate, read `ctx.extra["review_findings"]` and require that each one is resolved.
+- Put `checkpoint: true` on a node whose output a human must see before more budget is spent.
+
+See [TEAM.md](TEAM.md).
+
 ## Memory (optional)
 
 Add a `memory:` block to the contract and `note_decision`, `recall`, `remember` to `allowed_tools`.

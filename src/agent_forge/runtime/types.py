@@ -200,13 +200,58 @@ class Contract(BaseModel):
     memory: MemorySpec = Field(default_factory=MemorySpec)
 
 
+class DelegationBrief(BaseModel):
+    """What a node is asked to do, stated so that a worker with no other context can do it.
+
+    The runtime hands it to the worker (``ctx.extra["brief"]``), records it in the trace and prints
+    it in the approval package, so the task a node was given is part of the audit record.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str  # the one thing this node must achieve
+    deliverable: str = ""  # what it hands back, and in what form
+    done_when: list[str] = Field(default_factory=list)  # checkable conditions for "finished"
+    constraints: list[str] = Field(default_factory=list)  # rules it must keep while working
+    out_of_scope: list[str] = Field(default_factory=list)  # what it must not do or decide
+
+
+class ReviewFinding(BaseModel):
+    """One problem a reviewer found in another node's accepted output. Packs may add fields."""
+
+    model_config = ConfigDict(extra="allow")
+
+    target_node: str  # the reviewed node that must fix it
+    location: str = ""  # where in that node's output, e.g. "claims/C2"
+    severity: Literal["blocking", "advisory"] = "blocking"  # blocking sends the work back; advisory is only shown
+    problem: str
+    evidence: str = ""  # verbatim text that shows the problem (a pack gate should check it)
+    remedy: str = ""  # what the author must change
+
+
+class ReviewReport(BaseModel):
+    """Output of a ``kind: review`` node. Packs may extend it with their own fields."""
+
+    model_config = ConfigDict(extra="allow")
+
+    findings: list[ReviewFinding] = Field(default_factory=list)
+    summary: str = ""
+
+
 class NodeSpec(BaseModel):
     """A node in workflow.yaml."""
 
     id: str
     worker: str  # "workers/discover.py:run" relative to the workflow dir, or "pkg.module:func"
     depends_on: list[str] = Field(default_factory=list)
-    kind: Literal["bounded", "script"] = "bounded"  # bounded = repair loop + PreStop gates; script = run once
+    # bounded = repair loop + PreStop gates; script = run once; review = a bounded node that inspects the
+    # accepted output of other nodes with nothing else in its context and can send that work back.
+    kind: Literal["bounded", "script", "review"] = "bounded"
+    brief: DelegationBrief | None = None  # the task statement handed to the worker
+    reviews: list[str] = Field(default_factory=list)  # kind=review: the nodes whose output it inspects
+    max_review_rounds: int = 1  # kind=review: how many times blocking findings may send work back
+    # A human must approve this node's accepted output before any node that depends on it runs.
+    checkpoint: bool = False
     role: str = "worker"  # model role from models.yaml
     output_schema: str | None = None  # name of a model in agent_forge.runtime.types or "file.py:Model"
     max_attempts: int | None = None  # overrides contract.max_attempts

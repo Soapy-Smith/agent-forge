@@ -326,20 +326,34 @@ async def write_coverage(ctx: WorkerContext, branch: str, queries: list[str], so
 # --------------------------------------------------------------------------- #
 
 
-def repair_work_order(ctx: WorkerContext) -> str:
-    """The specific defects of the previous attempt, as instructions. Empty on attempt 1."""
+def repair_work_order(ctx: WorkerContext, *, quotes: bool = True) -> str:
+    """The specific defects of the previous attempt, as instructions. Empty on attempt 1.
+
+    ``quotes=False`` for a node whose output has no quotes of its own (the reviewer).
+    """
     if not ctx.defects:
         return ""
-    lines = [
-        f"REPAIR WORK ORDER (attempt {ctx.attempt}). Your previous output was rejected by the deterministic checker.",
-        "Fix every defect below and change nothing else. The previous output is in the task block as `previous_output`.",
-    ]
+    if all(d.code == "REVIEW_FINDING" for d in ctx.defects):
+        # not a gate failure: the output passed the checker and a reviewer sent it back
+        lines = [
+            (f"REWORK ORDER (attempt {ctx.attempt}). Your previous output passed the deterministic checker, but a reviewer "
+            "sent it back."),
+            ("Resolve every finding below and change nothing else. The previous output is in the task block as "
+            "`previous_output`; its quotes are fine and stay usable."),
+        ]
+        quotes = False
+    else:
+        lines = [
+            f"REPAIR WORK ORDER (attempt {ctx.attempt}). Your previous output was rejected by the deterministic checker.",
+            "Fix every defect below and change nothing else. The previous output is in the task block as `previous_output`.",
+        ]
     for i, d in enumerate(ctx.defects, 1):
         lines.append(f"{i}. [{d.code}] at {d.location or '(output)'}: {d.message}")
         if d.remediation_action:
             lines.append(f"   Required fix: {d.remediation_action}")
-    lines.append("If the task block has `rejected_earlier`, those quotes were already rejected in this run: "
-                 "do not use any of them again.")
+    if quotes:
+        lines.append("If the task block has `rejected_earlier`, those quotes were already rejected in this run: "
+                     "do not use any of them again.")
     return "\n".join(lines)
 
 
@@ -429,6 +443,8 @@ def _rejected_claims(ctx: WorkerContext) -> list[dict[str, Any]]:
     by_id = {str(c.get("id")): c for c in previous.get("claims") or [] if isinstance(c, dict)}
     out = []
     for d in ctx.defects:
+        if d.code.startswith("REVIEW_FINDING"):
+            continue  # the reviewer objected to the claim's wording, not to its quote: the quote stays usable
         parts = str(d.location or "").split("/")
         claim = by_id.get(parts[1]) if len(parts) > 1 and parts[0] == "claims" else None
         if claim and claim.get("quote"):

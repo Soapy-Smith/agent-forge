@@ -178,6 +178,7 @@ async def run_bounded_loop(
     escalate_role: str | None = "orchestrator",
     scope_to_artifacts: bool = False,
     version: str = "",
+    context_extra: dict[str, Any] | None = None,
 ) -> LoopResult:
     """Run `worker` for `node` inside a bounded generate/evaluate/keep-or-discard loop.
 
@@ -216,13 +217,21 @@ async def run_bounded_loop(
     decisions = DecisionLog(store.run_dir)
     st = _LoopState(role=node.role)
     round_start = 0  # number of attempts made in earlier rounds; this round may add max_attempts more
+    # Set while this node is being reworked after a review: the reviewer's findings. They are the
+    # first work order of the round and are handed to the gates of every attempt in it.
+    rework: dict[str, Any] | None = None
     if has_loop_record and loop_state == RUNNING:
-        _restore(st, store, node, record)
-        round_start = min(max(int(record.get("round_start") or 0), 0), len(st.attempts))
+        rework = record.get("rework") if isinstance(record.get("rework"), dict) else None
+        round_start = min(max(int(record.get("round_start") or 0), 0), len(record.get("attempts") or []))
+        _restore(st, store, node, record, keep_after=round_start if rework else 0)
         if round_start and round_start == len(st.attempts):
             # A retry round granted by `resume`: the last defects/output stay as the work order, but
             # stall detection and escalation start over.
             st.role, st.escalated, st.last_signature = node.role, False, None
+            if rework:
+                # The accepted output is what the reviewer objected to: it is no longer "the best so
+                # far". The findings are the work order; the old output is shown as the previous one.
+                st.prev_defects = [Defect.model_validate(d) for d in rework.get("defects") or []]
         # A crash may have left a half-finished attempt in the workspace: go back to the last checkpoint.
         store.discard_changes(scope)
         tracer.emit(
@@ -253,6 +262,7 @@ async def run_bounded_loop(
             max_attempts=max_attempts,
             loop_input_hash=input_hash,
             round_start=round_start,
+            rework=rework,
         )
         # Spend must survive a hard crash: the budget snapshot is written with every attempt.
         store.update_state(budget=budget.snapshot())
@@ -300,11 +310,13 @@ async def run_bounded_loop(
             previous_output=st.prev_output, tracer=tracer,
             # Everything this node has already established or ruled out in this run, not just the last
             # attempt's defects: a retry (or a run resumed later) must not rediscover a rejected idea.
-            extra={"decisions": decisions.read(node_id=node.id)},
+            extra={**(context_extra or {}), "decisions": decisions.read(node_id=node.id),
+                   "review_findings": list((rework or {}).get("findings") or [])},
         )
         try:
             outcome = await _run_attempt(
-                worker, ctx, node=node, harness=harness, gates=gates, store=store, workflow_dir=wf_dir
+                worker, ctx, node=node, harness=harness, gates=gates, store=store, workflow_dir=wf_dir,
+                review_findings=ctx.extra["review_findings"],
             )
         except BudgetExceeded as exc:
             outcome = _Outcome(
@@ -408,6 +420,7 @@ async def _run_attempt(
     gates: Gates,
     store: RunStore,
     workflow_dir: str,
+    review_findings: list[dict[str, Any]] | None = None,
 ) -> _Outcome:
     """generate + evaluate for one attempt. BudgetExceeded and CancelledError propagate."""
     workspace = str(harness.workspace)
@@ -469,6 +482,9 @@ async def _run_attempt(
             extra={
                 "run_inputs": ctx.inputs.get("inputs", {}) if isinstance(ctx.inputs, dict) else {},
                 "upstream": {k: v for k, v in ctx.inputs.items() if k != "inputs"} if isinstance(ctx.inputs, dict) else {},
+                # While a node is reworked after a review: the findings it must resolve, so a pack
+                # gate can check deterministically that each one was dealt with.
+                "review_findings": list(review_findings or []),
             },
         )
     )
@@ -490,12 +506,16 @@ def _load_attempts(record: dict[str, Any]) -> list[AttemptRecord]:
     return [AttemptRecord.model_validate(a) for a in record.get("attempts") or []]
 
 
-def _restore(st: _LoopState, store: RunStore, node: NodeSpec, record: dict[str, Any]) -> None:
-    """Rebuild loop state from the node record + per-attempt output files (crash-resume)."""
+def _restore(st: _LoopState, store: RunStore, node: NodeSpec, record: dict[str, Any], keep_after: int = 0) -> None:
+    """Rebuild loop state from the node record + per-attempt output files (crash-resume).
+
+    ``keep_after``: only attempts numbered above it may count as "best so far" (a rework round does
+    not fall back to the output the reviewer sent back).
+    """
     st.attempts = _load_attempts(record)
     st.role = record.get("role") or node.role
     st.escalated = bool(record.get("escalated", False))
-    kept = [a for a in st.attempts if a.kept]
+    kept = [a for a in st.attempts if a.kept and a.attempt > keep_after]
     best = record.get("best_output_attempt")
     best_rec = next((a for a in kept if a.attempt == best), kept[-1] if kept else None)
     if best_rec is not None:

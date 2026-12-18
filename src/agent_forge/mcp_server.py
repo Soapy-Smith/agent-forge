@@ -102,7 +102,7 @@ class RunSummary(BaseModel):
 
     run_id: str
     workflow: str = ""
-    status: str = Field(description="ACCEPTED | AWAITING_APPROVAL | AWAITING_MODEL | BLOCKED | EXHAUSTED | FAILED")
+    status: str = Field(description="ACCEPTED | AWAITING_APPROVAL | AWAITING_CHECKPOINT | AWAITING_MODEL | BLOCKED | EXHAUSTED | FAILED")
     ok: bool = Field(description="True only for ACCEPTED / AWAITING_APPROVAL / APPROVED")
     reason: str = ""
     final_node: str = ""
@@ -213,6 +213,11 @@ def _next_steps(status: str, run_id: str) -> list[str]:
                 (f"Then call host_submit_answers('{run_id}', {{request_id: answer, ...}}). The run continues and returns "
                  "either more requests (a later node, or a repair request carrying the gate's defect list) or the "
                  "final verdict. The gates decide; attempts are counted by the server and cannot be extended.")]
+    if status == "AWAITING_CHECKPOINT":
+        return [("The run is paused at a checkpoint: the work so far passed its gates, and a human must approve it "
+                 "before the remaining nodes run. Show the user the top of the approval package."),
+                (f"The decision is a human action: `agent-forge checkpoint {run_id} --reviewer <name>` (or --reject). "
+                 "No MCP tool can record it, and resume_run will not get past the checkpoint without it.")]
     if status == "ACCEPTED":
         return ["Every gate passed. Read the outputs with get_artifact."]
     if status == "AWAITING_APPROVAL":

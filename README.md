@@ -78,6 +78,16 @@ and dropped when it is not. Each entry carries the run it came from, an expiry d
 conditions under which it still applies. `agent-forge memory list|show|retire|prune` inspects the
 store; `--no-memory` switches it off. See [docs/MEMORY.md](docs/MEMORY.md).
 
+## Team harness
+
+A node can carry a delegation brief (objective, deliverable, what finished means, what is out of
+scope). A `kind: review` node inspects other nodes' accepted output with nothing else in its context
+and under a different model role; a blocking finding sends the work back into the author's repair
+loop, bounded by `max_review_rounds`. A reviewer can only stop work, never accept it, and its own
+output is gated first so an invented objection goes nowhere. `checkpoint: true` pauses the run until
+a human approves a node's output (`agent-forge checkpoint <run> --reviewer NAME`), bound to that
+exact output. See [docs/TEAM.md](docs/TEAM.md).
+
 ### Use your own documents
 
 ```bash
@@ -160,8 +170,8 @@ the workspace. A deliverable path only ever holds an accepted artifact: when a n
   evaluates every node again under the changed pack.
 - `--force NODE` runs that node's worker and gates again even though it passed.
 
-Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `AWAITING_MODEL`, `APPROVED`, `REJECTED`,
-`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way,
+Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `AWAITING_CHECKPOINT`, `AWAITING_MODEL`, `APPROVED`, `REJECTED`,
+`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way, 7 waiting at a checkpoint,
 2 blocked, 3 exhausted, 4 failed, 1 usage or configuration error (including a refused resume
 or approval), 130 interrupted with Ctrl-C (the run stays `RUNNING` and can be resumed). A
 worker that calls `sys.exit()` is a failed attempt, never exit code 0.
