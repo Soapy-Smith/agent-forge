@@ -28,13 +28,15 @@ source documents as text, see `agent-forge ingest`; allows cited briefs as tasks
 | Milestone | When every task of the open milestone is done, the project waits. | You (sign-off) |
 | Change | Editing a requirement, or approving a new plan, marks the affected work stale. | Code (which tasks), you (the change) |
 
-Three kinds of task, each with its own definition of done:
+Five kinds of task, each with its own definition of done:
 
 | Kind | Workflow | Done when |
 | --- | --- | --- |
 | `deliverable` | `deliverable` | The document meets its acceptance criteria (see below) |
 | `brief` | `verified_brief` | Every statement is tied to a verbatim quote of the sources |
 | `code` | `code_change` | The repository's tests pass on the change, and you approved the patch |
+| `research` | `research` | Every question has a sourced finding or a recorded gap, and a second agent re-opened each source (needs `--web-research`) |
+| `ideas` | `ideas` | Each proposal is complete, traced, testable and scored; a challenger argued against it. Nothing is adopted without you |
 
 A later task can build on an earlier one: a deliverable that depends on other tasks is shown their
 accepted output as context.
@@ -103,3 +105,16 @@ owner-supplied files, such as research notes, to the project. Every deliverable 
 as context, and they are part of each task's hash, so editing a reference makes the tasks that used
 it stale. The gates do not check a reference: a document may cite it, but whether the reference
 itself is right is for the owner to judge.
+
+## Research, round tables and proposals in a project
+
+- A `research` task (`questions: [...]`) needs `project init --web-research`. Tasks that list it in
+  `after` are shown its notes. See [RESEARCH.md](RESEARCH.md).
+- A `deliverable` task may carry `panel: [{seat, lens}]` and `panel_rounds`: a round table of up to
+  three critics. See [TEAM.md](TEAM.md).
+- An `ideas` task produces R&D proposals, scored against weights the system sets from the goal
+  before any idea exists (or `idea_weights` / `idea_min_score` in `project.yaml`).
+  `agent-forge project proposals <dir>` lists them; only `project adopt ... --reviewer <owner>`
+  turns one into a requirement, and the project then waits for a new approved plan.
+- `--separate-agents --manager <name>` on `project plan` and `project run` makes each role's
+  answer come from a different named agent.
