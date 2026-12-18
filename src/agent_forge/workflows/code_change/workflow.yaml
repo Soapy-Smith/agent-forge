@@ -1,0 +1,45 @@
+name: code_change
+final_node: package
+nodes:
+  - id: prepare             # deterministic: hash the repository, run the check once, before any change
+    worker: workers/steps.py:prepare
+    kind: script
+    input_keys: [repo, check, check_timeout_s, sandbox]
+    artifacts: {baseline: baseline.json}
+  - id: implement
+    worker: workers/steps.py:implement
+    depends_on: [prepare]
+    kind: bounded
+    role: worker
+    output_schema: workers/steps.py:ChangeSet
+    artifacts: {changeset: changeset.json, patch: change.patch}
+    brief:
+      objective: Change the repository so that the task is done and its check passes.
+      deliverable: The complete new content of every file you change.
+      done_when:
+        - The check passes with your change applied.
+        - The change is the smallest one that does the task.
+      constraints:
+        - Existing tests and build configuration stay exactly as they are.
+      out_of_scope:
+        - Refactoring, reformatting or fixing anything the task does not name.
+  - id: review              # clean context: the task and the patch, nothing of the author's reasoning
+    worker: workers/steps.py:review
+    kind: review
+    reviews: [implement]
+    depends_on: [implement]
+    role: verifier
+    input_keys: [task]
+    max_review_rounds: 1
+    artifacts: {review: review.json}
+    brief:
+      objective: Find what the tests cannot show - special-casing of test inputs, or behaviour weakened beyond the task.
+      deliverable: Findings that each quote one changed line of the patch; none if the patch is fine.
+      out_of_scope:
+        - Style, naming and anything you cannot point at in the patch.
+        - Accepting or rewriting the change.
+  - id: package             # deterministic: run the check once more, write the report
+    worker: workers/steps.py:package
+    depends_on: [prepare, implement, review]
+    kind: script
+    artifacts: {report: report.md}

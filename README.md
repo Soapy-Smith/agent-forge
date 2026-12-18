@@ -88,6 +88,22 @@ output is gated first so an invented objection goes nowhere. `checkpoint: true` 
 a human approves a node's output (`agent-forge checkpoint <run> --reviewer NAME`), bound to that
 exact output. See [docs/TEAM.md](docs/TEAM.md).
 
+## Code changes
+
+The `code_change` pack turns a task and a repository into a tested patch. The model only proposes
+file contents: it has no tool that runs anything and never sees a way to change the check command.
+The gate applies the change to a throwaway copy, refuses edits to existing tests and build
+configuration, and runs the repository's own tests in a sandbox (scrubbed environment, resource
+limits, no network where the machine allows it). A reviewer that sees only the task and the patch
+can send it back. Your repository is never modified: the result is `change.patch` and a report, and
+the run always ends waiting for your approval. See
+[the pack README](src/agent_forge/workflows/code_change/README.md).
+
+```bash
+agent-forge run code_change -i task="..." -i repo=/path/to/repo      # add --host to be the model yourself
+agent-forge eval code_change                                         # 12 labelled cases
+```
+
 ### Use your own documents
 
 ```bash
