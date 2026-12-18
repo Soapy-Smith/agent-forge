@@ -64,7 +64,8 @@ STATUS_STYLE = {
     "BLOCKED": "red", "EXHAUSTED": "red", "FAILED": "bold red", "REJECTED": "bold red", "SKIPPED": "dim",
     "INTERRUPTED": "yellow",
 }
-BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "fetch_url"}
+BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "search_passages", "read_passage",
+                      "corpus_outline", "fetch_url"}
 # Standard key variable per LiteLLM vendor prefix, used only to report "set / not set".
 VENDOR_KEY_ENV = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
