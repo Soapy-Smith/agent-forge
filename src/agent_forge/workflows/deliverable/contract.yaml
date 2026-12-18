@@ -1,12 +1,12 @@
 # deliverable - a written work product, accepted only when it meets stated acceptance criteria.
 name: deliverable
-version: 0.1.0
+version: 0.1.1
 description: >
   Write one document (a plan, a proposal, an analysis, a procedure, a decision memo) against a brief
   and a list of acceptance criteria. Criteria that code can decide (required sections, required or
   forbidden phrases, length, a table with given columns) are checked deterministically. Criteria
   that need judgement go to a reviewer that sees only the document, the brief and those criteria,
-  and must quote the passage it relies on. The gates prove the form and the reviewer's grounding.
+  and must quote the passage it relies on (it also sees the earlier work the document builds on). The gates prove the form and the reviewer's grounding.
   They do not prove the content is true.
 
 inputs:

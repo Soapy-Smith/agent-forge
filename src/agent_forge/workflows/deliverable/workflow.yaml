@@ -21,7 +21,7 @@ nodes:
     reviews: [draft]
     depends_on: [draft]
     role: verifier
-    input_keys: [brief, criteria]
+    input_keys: [brief, criteria, context]   # context = earlier accepted work, needed to judge consistency with it
     max_review_rounds: 1
     artifacts: {review: review.json}
     brief:

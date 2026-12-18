@@ -111,8 +111,9 @@ async def test_a_deliverable_run_records_how_each_criterion_was_checked(tmp_path
     draft = next(p for p in prompts if p["task"] == "draft")
     assert draft["context"][0] == {"path": "earlier.md", "content": earlier.read_text()} and draft["context"][1]["note"] == "could not be read"
     review = next(p for p in prompts if p["task"] == "review")
-    assert [c["id"] for c in review["criteria"]] == ["A5"] and "context" not in review and "requirements" not in review, \
-        "the reviewer sees the document, the brief and the judged criteria only"
+    assert [c["id"] for c in review["criteria"]] == ["A5"] and "requirements" not in review and "assumptions" not in json.dumps(review), \
+        "the reviewer sees the document, the brief, the judged criteria and the earlier work, nothing of the author's own"
+    assert review["context"][0]["content"] == earlier.read_text(), "consistency with earlier work cannot be judged without it"
     only_code = await run_workflow(DELIV, {"brief": "Write it", "criteria": CRITERIA[:4]}, runs_root=tmp_path / "runs2")
     calls = [e for e in read_trace(only_code.run_dir / "trace.jsonl") if e["kind"] == "llm.call" and e.get("node_id") == "review"]
     assert only_code.status == "ACCEPTED" and calls == [], "with nothing to judge, no reviewer is asked"
