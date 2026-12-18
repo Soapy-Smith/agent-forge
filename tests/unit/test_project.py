@@ -354,6 +354,26 @@ async def test_planning_in_host_mode_waits_for_the_model(tmp_path):
     assert GOAL in text and REQS[1] in text and "OBJECTIVE: Break the goal into the smallest set of checkable tasks" in text
 
 
+async def test_reference_files_reach_every_document_task_and_a_changed_reference_makes_them_stale(tmp_path):
+    notes = tmp_path / "notes.md"
+    notes.write_text("# Notes\n\nThe night shift starts at 22:00.\n")
+    root = tmp_path / "proj"
+    P.init_project(root, name="shift", goal=GOAL, requirements=REQS, references=[str(notes)])
+    with pytest.raises(P.ProjectError, match="reference file not found"):
+        P.init_project(tmp_path / "other", name="x", goal="g", requirements=["r"], references=[str(tmp_path / "nope.md")])
+    await P.make_plan(root)
+    approve(root, "plan-1")
+    view = await P.run_project(root)
+    assert tasks(view) == {"T1": "done", "T2": "done", "T3": "not started"}
+    job = yaml.safe_load((root / "line/queue/T1.yaml").read_text())
+    assert job["inputs"]["context"] == [str(notes)], "a task without upstream work still gets the owner's reference"
+    notes.write_text("# Notes\n\nThe night shift starts at 23:00.\n")
+    assert tasks(P.status(root)) == {"T1": "stale", "T2": "stale", "T3": "not started"}
+    events = []
+    await P.run_project(root, on_event=events.append)
+    assert next(e for e in events if e["kind"] == "stale")["reset"] == ["T1", "T2"]
+
+
 def test_reset_jobs_cascades_and_keeps_history(tmp_path):
     line = factory.init_line(tmp_path / "line", workflow="deliverable")
     for jid, after in (("a", []), ("b", ["a"]), ("c", ["b"]), ("d", [])):

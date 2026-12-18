@@ -95,3 +95,11 @@ approved; tasks that are identical in the new plan keep their results too.
 - The offline stand-in writes a mechanical plan (one document per requirement plus a summary) and
   mechanical documents. Real planning needs a real model or host mode.
 - Editing a task's title does not make it stale; editing its objective, criteria or dependencies does.
+
+## Reference files
+
+`project init --reference <file>` (repeatable), or a `references:` list in `project.yaml`, attaches
+owner-supplied files, such as research notes, to the project. Every deliverable task receives them
+as context, and they are part of each task's hash, so editing a reference makes the tasks that used
+it stale. The gates do not check a reference: a document may cite it, but whether the reference
+itself is right is for the owner to judge.

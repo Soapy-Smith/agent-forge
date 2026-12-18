@@ -68,6 +68,9 @@ class ProjectConfig(BaseModel):
     repo: str | None = None  # a code repository: allows code tasks
     sources: str | None = None  # a folder of source documents (already ingested text): allows brief tasks
     check: str | None = None  # the repository's test command, if not the default
+    # Reference files the owner supplies (research notes, facts, house rules). Every document task is
+    # shown them as context. They are the owner's material: the gates do not check what they say.
+    references: list[str] = Field(default_factory=list)
     max_tasks: int = 12
     max_parallel: int = 2
 
@@ -149,7 +152,8 @@ class Project:
 
 
 def init_project(root: Path, *, name: str | None, goal: str, requirements: list[str], constraints: list[str] | None = None,
-                 repo: str | None = None, sources: str | None = None, audience: str = "") -> Project:
+                 repo: str | None = None, sources: str | None = None, audience: str = "",
+                 references: list[str] | None = None) -> Project:
     root = Path(root)
     if (root / "project.yaml").exists():
         raise ProjectError(f"{root} already is a project")
@@ -158,11 +162,15 @@ def init_project(root: Path, *, name: str | None, goal: str, requirements: list[
     for label, path in (("repo", repo), ("sources", sources)):
         if path and not Path(path).is_dir():
             raise ProjectError(f"{label} directory not found: {path}")
+    for ref in references or []:
+        if not Path(ref).is_file():
+            raise ProjectError(f"reference file not found: {ref}")
     root.mkdir(parents=True, exist_ok=True)
     cfg = ProjectConfig(
         name=name or root.name, goal=goal.strip(), audience=audience, constraints=list(constraints or []),
         requirements=[Requirement(id=f"R{i}", text=t.strip()) for i, t in enumerate(requirements, 1)],
-        repo=str(Path(repo).resolve()) if repo else None, sources=str(Path(sources).resolve()) if sources else None)
+        repo=str(Path(repo).resolve()) if repo else None, sources=str(Path(sources).resolve()) if sources else None,
+        references=[str(Path(r).resolve()) for r in references or []])
     (root / "project.yaml").write_text(yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, width=100), encoding="utf-8")
     return Project(root)
 
@@ -182,6 +190,19 @@ async def make_plan(root: Path, *, host: bool = False, profile: str | None = Non
 # --------------------------------------------------------------------------- #
 
 
+def _task_hash(task: dict[str, Any], cfg: ProjectConfig) -> str:
+    """The plan rules' task hash, extended by the content of the owner's reference files for document tasks:
+    when the reference material changes, the documents written from it are out of date."""
+    base = _plan_rules().task_hash(task, {r.id: r.text for r in cfg.requirements})
+    if task.get("kind") != "deliverable" or not cfg.references:
+        return base
+    digest = hashlib.sha256()
+    for ref in cfg.references:
+        path = Path(ref)
+        digest.update(path.read_bytes() if path.is_file() else b"<missing>")
+    return base + "-" + digest.hexdigest()[:8]
+
+
 def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds: dict[str, str]) -> dict[str, Any]:
     reqs = {r.id: r.text for r in cfg.requirements}
     kind = task["kind"]
@@ -195,7 +216,7 @@ def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds:
         "requirements": [f"{r}: {reqs[r]}" for r in task.get("satisfies") or [] if r in reqs],
         # what the tasks it depends on produced: later work builds on earlier, accepted work
         "context": [str(project.line_dir / "runs" / dep / "workspace" / PRIMARY_OUTPUT[kinds[dep]])
-                    for dep in task.get("after") or [] if dep in kinds],
+                    for dep in task.get("after") or [] if dep in kinds] + list(cfg.references),
     }}
 
 
@@ -218,10 +239,10 @@ def _sync(project: Project) -> dict[str, Any]:
     if line_cfg.get("max_parallel") != cfg.max_parallel:
         line_cfg["max_parallel"] = cfg.max_parallel
         line.config_path.write_text(yaml.safe_dump(line_cfg, sort_keys=False), encoding="utf-8")
-    reqs = {r.id: r.text for r in cfg.requirements}
+    {r.id: r.text for r in cfg.requirements}
     tasks = {t["id"]: t for t in plan["tasks"]}
     kinds = {tid: t["kind"] for tid, t in tasks.items()}
-    hashes = {tid: R.task_hash(t, reqs) for tid, t in tasks.items()}
+    hashes = {tid: _task_hash(t, cfg) for tid, t in tasks.items()}
 
     # 1. jobs of tasks that left the plan, or whose work changed, are out of date
     existing = {p.stem for p in line.queue.glob("*.yaml")}
@@ -344,7 +365,7 @@ def status(root: Path) -> dict[str, Any]:
         return view
     run_id, plan = got
     R = _plan_rules()
-    reqs = {r.id: r.text for r in cfg.requirements}
+    {r.id: r.text for r in cfg.requirements}
     line = project.line()
     board = line.board() if line else {"jobs": [], "stop": None, "cost_usd": 0.0}
     jobs = {j["id"]: j for j in board["jobs"]}
@@ -353,7 +374,7 @@ def status(root: Path) -> dict[str, Any]:
     task_state: dict[str, str] = {}
     for t in plan["tasks"]:
         job = jobs.get(t["id"])
-        fresh = state["tasks"].get(t["id"], {}).get("hash") == R.task_hash(t, reqs)
+        fresh = state["tasks"].get(t["id"], {}).get("hash") == _task_hash(t, cfg)
         if job is None:
             task_state[t["id"]] = "not started"
         elif not fresh:

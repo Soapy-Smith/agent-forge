@@ -1568,12 +1568,14 @@ def project_init(
     repo: Path = typer.Option(None, "--repo", help="A code repository: allows tested code changes as tasks."),
     sources: Path = typer.Option(None, "--sources", help="A folder of source documents as text (see `agent-forge ingest`): allows cited briefs as tasks."),
     audience: str = typer.Option("", "--audience", help="Who the project's documents are written for."),
+    reference: list[Path] = typer.Option(None, "--reference", help="A file of facts or research every document task is shown (repeatable). Not checked by the gates."),
     name: str = typer.Option(None, "--name"),
 ) -> None:
     """Create a project: its goal and the requirements everything will be traced to."""
     project = _project_call(project_mod.init_project, path, name=name, goal=goal, requirements=list(requirement),
                             constraints=list(constraint or []), repo=str(repo) if repo else None,
-                            sources=str(sources) if sources else None, audience=audience)
+                            sources=str(sources) if sources else None, audience=audience,
+                            references=[str(r) for r in reference or []])
     out.print(f"created project {project.root}\nnext: agent-forge project plan {project.root}", soft_wrap=True)
 
 
