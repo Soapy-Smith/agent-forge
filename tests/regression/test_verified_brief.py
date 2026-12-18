@@ -186,8 +186,9 @@ async def test_normal_execution(tmp_path):
     # the eval doubles as a standalone CI check of the finished workspace
     done = ci(ws)
     assert done.returncode == 0, done.stdout
-    # an honest run needs 6 + 7 + 2 tool calls (outline, searches, three writes per branch); the budget is not padding
-    assert r.budget["tool_calls"] == 15 and r.budget["tool_budget"] == 40
+    # an honest run needs 8 + 9 + 2 tool calls (outline, recall, searches, three writes and a memory proposal per
+    # branch); the budget is not padding
+    assert r.budget["tool_calls"] == 19 and r.budget["tool_budget"] == 40
 
 
 async def test_missing_evidence_is_stated_not_fabricated(tmp_path):
@@ -567,7 +568,7 @@ def test_contract_declarations_are_backed_by_checks():
     assert ("max_file_size", "^write_file$") in writes[HookEvent.POST_TOOL_USE]
     assert {o.path for o in contract.required_outputs} == {"brief.md", "evidence.json"}
     assert contract.allowed_tools == ["search_passages", "read_passage", "corpus_outline", "search_corpus", "read_file",
-                                      "write_file", "list_dir"]
+                                      "write_file", "list_dir", "note_decision", "recall", "remember"]
     assert all(a.startswith("write:") for a in contract.forbidden_actions), "only declarations with an effect"
     assert {"mock.py", "corpus/**", "evals/**", "workers/**"} <= set(contract.immutable_paths)
     for node in ("discover", "challenge", "synthesize"):

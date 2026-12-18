@@ -38,6 +38,12 @@ my_pack/
    version and a hash of every immutable file are recorded in each run's `state.json` and
    approval package, so a reviewer knows exactly which rules judged the artifact.
 
+## Memory (optional)
+
+Add a `memory:` block to the contract and `note_decision`, `recall`, `remember` to `allowed_tools`.
+Remember things that a later run must still verify (where to look), not conclusions. See
+[MEMORY.md](MEMORY.md).
+
 ## Check before you ship
 
 ```bash

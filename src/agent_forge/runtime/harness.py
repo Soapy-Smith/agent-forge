@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fnmatch
 import hashlib
 import inspect
@@ -74,6 +75,18 @@ from agent_forge.runtime.types import (
 __all__ = ["Harness", "NodeHarness", "Tool", "ToolError", "register_builtin_tools"]
 
 _PREFIX_RE = re.compile(r"^([a-z][a-z0-9_]*):(.*)$", re.DOTALL)
+
+
+_CALL: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("agent_forge_tool_call", default=None)
+
+
+def current_call() -> dict[str, Any]:
+    """Who is calling the tool that is executing right now: {node_id, attempt, run_id, tool}.
+
+    Lets a tool attribute what it records (a decision, a memory proposal) to the node and attempt
+    that made the call, without the worker being able to claim to be another node.
+    """
+    return dict(_CALL.get() or {})
 
 
 class ToolError(Exception):
@@ -397,7 +410,11 @@ class Harness:
         # 5. execute (a writing tool's target is snapshotted so a PostToolUse refusal can undo the write)
         undo = self._snapshot_target(tool, args)
         try:
-            output = await asyncio.wait_for(self._execute(tool, args), timeout=tool.timeout_s or self.policy.tool_timeout_s)
+            token = _CALL.set({"node_id": node_id, "attempt": attempt, "run_id": self.run_id, "tool": name})
+            try:
+                output = await asyncio.wait_for(self._execute(tool, args), timeout=tool.timeout_s or self.policy.tool_timeout_s)
+            finally:
+                _CALL.reset(token)
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, ToolError):
                 code, message, remediation, decision, location = exc.code, exc.message, exc.remediation, exc.decision, exc.location

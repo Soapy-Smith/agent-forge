@@ -166,6 +166,8 @@ async def run_case(case: dict[str, Any], suite: dict[str, Any], *, runs_root: Pa
         result = await engine.run_workflow(
             pack, dict(case.get("inputs") or {}), runs_root=runs_root, run_id=res.id, profile=profile,
             models_path=models_path, provider=provider, corpus_dir=corpus,
+            # each case gets its own empty memory: a case must not be helped by what an earlier case learned
+            memory_root=runs_root.parent / "memory" / res.id,
         )
     except Exception as exc:  # noqa: BLE001 - a crashing case is a result, not a reason to lose the suite
         res.status, res.outcome, res.note = "ERROR", "error", f"{type(exc).__name__}: {exc}"[:400]

@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agent_forge.runtime.memory import DecisionLog, Proposals, settle_run_memory
 from agent_forge.runtime.state import (
     RunStore,
     atomic_write_text,
@@ -561,6 +562,33 @@ def build_approval_package(
             for doc, total in _coverage_documents(coverage)
         ]), ""]
 
+    decisions = DecisionLog(store.run_dir).read()
+    if decisions:
+        # What the run established, ruled out or left open: the reviewer sees the dead ends, not only the result.
+        md += ["### Decision record", "", _table(["id", "kind", "node", "attempt", "by", "statement"], [
+            [d.get("id"), d.get("kind"), d.get("node_id") or "-", d.get("attempt") or "-", d.get("source") or "-",
+             _cell(d.get("statement"), 220)] for d in decisions[-60:]
+        ]), ""]
+        if len(decisions) > 60:
+            md += [f"_{len(decisions) - 60} earlier entries are in decisions.jsonl._", ""]
+    recalls = [e for e in events if e.get("kind") == "memory.recall" and e.get("ids")]
+    pending_memory = Proposals(store.run_dir).pending()
+    if recalls or pending_memory:
+        md += ["### Memory", ""]
+        if recalls:
+            used = sorted({i for e in recalls for i in e["ids"]})
+            md.append(f"- Used from earlier runs: {len(used)} entr{'y' if len(used) == 1 else 'ies'} ({', '.join(used)}). "
+                      "Each carries the run it came from; see `agent-forge memory show <id>`.")
+        if pending_memory:
+            fate = {"ACCEPTED": "kept (the run was accepted)", "APPROVED": "kept (approved)",
+                    "AWAITING_APPROVAL": "held until this run is approved; dropped if it is rejected",
+                    "AWAITING_MODEL": "held until the run finishes"}.get(status, "dropped (the run did not pass)")
+            md.append(f"- Proposed by this run: {len(pending_memory)}, {fate}.")
+            md += ["", _table(["scope", "kind", "node", "text"], [
+                [p.get("scope"), p.get("kind"), p.get("node_id") or "-", _cell(p.get("text"), 200)] for p in pending_memory
+            ])]
+        md.append("")
+
     md += ["## 4. Workspace changes (first checkpoint -> HEAD)", ""]
     if changes["available"]:
         md += [f"`{changes['first'][:12]}` -> `{changes['head'][:12]}`", ""]
@@ -664,6 +692,8 @@ def build_approval_package(
     text = "\n".join(md).rstrip() + "\n"
     twin: dict[str, Any] = {
         "retrieval_coverage": [{k: v for k, v in r.items() if k != "_file"} for r in coverage],
+        "decisions": decisions, "memory_proposals": pending_memory,
+        "memory_used": sorted({i for e in recalls for i in e["ids"]}),
         "run_id": run_id,
         "status": status,
         "generated_at": generated_at,
@@ -808,6 +838,9 @@ def record_decision(
         "workspace_dirty": bool(store.dirty_paths()),
         "overrides": sorted(set(overrides or [])),
     }
+    # Memory proposals of a run that needed sign-off are held until now: approval keeps them, rejection drops them.
+    record["memory"] = settle_run_memory(
+        store.run_dir, store.load_state(), "APPROVED" if decision == "approved" else "REJECTED", store.tracer)
     path = store.run_dir / "decision.json"
     if path.is_file():  # keep earlier decisions: an audit record is never silently overwritten
         try:
@@ -821,6 +854,6 @@ def record_decision(
         "approval.decision", decision=decision, status=status, reviewer=reviewer, note=note,
         package_sha256=package_sha, workspace_head=record["workspace_head"], overrides=record["overrides"],
     )
-    # state is written after the event so the stored trace anchor covers the decision itself
+    # state is written after the events so the stored trace anchor covers the decision itself
     store.update_state(status=status, decision={k: v for k, v in record.items() if k != "history"})
     return record

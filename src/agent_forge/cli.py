@@ -35,6 +35,7 @@ from agent_forge import __version__, engine
 from agent_forge.runtime import audit, evalsuite
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
+from agent_forge.runtime import memory as memory_mod
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -65,7 +66,7 @@ STATUS_STYLE = {
     "INTERRUPTED": "yellow",
 }
 BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "search_passages", "read_passage",
-                      "corpus_outline", "fetch_url"}
+                      "corpus_outline", "fetch_url", "note_decision", "recall", "remember"}
 # Standard key variable per LiteLLM vendor prefix, used only to report "set / not set".
 VENDOR_KEY_ENV = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
@@ -477,6 +478,7 @@ def run(
     force: list[str] = typer.Option(None, "--force", metavar="NODE", help="Re-run this node even if reusable."),
     tool_budget: int = typer.Option(None, "--tool-budget", min=0,
                                     help="Tool-call budget for this run instead of the contract's."),
+    no_memory: bool = typer.Option(False, "--no-memory", help="Run without the cross-run memory store."),
     host: bool = typer.Option(
         False, "--host",
         help="Host mode: no API. Each model call pauses the run with a request file that the assistant "
@@ -518,6 +520,7 @@ def run(
             workflow_dir, inputs, runs_root=root, run_id=run_id, models_path=models, policy_path=policy,
             profile=profile, approved_tools=list(approve_tool or []), corpus_dir=corpus_dir,
             force=set(force) if force else None, tool_budget=tool_budget, host=host or None,
+            use_memory=not no_memory,
         ),
         root / run_id / "trace.jsonl", progress=not (as_json or quiet),
     )
@@ -582,6 +585,85 @@ def _finish(result: engine.RunResult, contract: Contract | None, as_json: bool) 
     else:
         _render_result(result, contract)
     _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+# --------------------------------------------------------------------------- #
+# memory
+# --------------------------------------------------------------------------- #
+
+memory_app = typer.Typer(help="Inspect and manage the cross-run memory store.", no_args_is_help=True)
+app.add_typer(memory_app, name="memory")
+
+
+def _memory_store(runs_root: Path | None, memory_root: Path | None) -> memory_mod.MemoryStore:
+    return memory_mod.MemoryStore(memory_root or memory_mod.default_memory_root(_runs_root(runs_root)))
+
+
+_MEM_ROOT = typer.Option(None, "--memory-root", help="Memory directory [$AGENT_FORGE_MEMORY or <runs>/_memory].")
+_MEM_RUNS = typer.Option(None, "--runs-root", help="Runs directory the memory belongs to.")
+
+
+@memory_app.command("list")
+@_guard
+def memory_list(
+    scope: str = typer.Option(None, "--scope", help="Only this scope, e.g. global, workflow:verified_brief, corpus:<id>."),
+    include_all: bool = typer.Option(False, "--all", help="Also show expired and retired entries."),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """List memory entries: what is remembered, where it applies, where it came from, when it expires."""
+    store = _memory_store(runs_root, memory_root)
+    entries = store.list([scope] if scope else None, include_inactive=include_all)
+    if as_json:
+        _json_out({"store": str(store.root), "entries": entries})
+        return
+    if not entries:
+        out.print(f"no memory entries in {store.root}", soft_wrap=True)
+        return
+    table = Table(box=None, pad_edge=False)
+    for col in ("id", "scope", "kind", "status", "from run", "expires", "uses", "text"):
+        table.add_column(col, overflow="fold")
+    for e in entries:
+        status = e.get("status") if e.get("usable") else (e.get("unusable_because") or e.get("status"))
+        table.add_row(e["id"], e["scope"], e["kind"], str(status), str((e.get("origin") or {}).get("run_id")),
+                      str(e.get("expires_at") or "never")[:10], str(e.get("uses") or 0), escape(e["text"][:140]))
+    out.print(table)
+
+
+@memory_app.command("show")
+@_guard
+def memory_show(
+    entry_id: str = typer.Argument(..., metavar="ID"),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+) -> None:
+    """Show one entry in full, including its origin (run, node, workspace commit) and validity conditions."""
+    store = _memory_store(runs_root, memory_root)
+    found = next((e for e in store.list(include_inactive=True) if e["id"] == entry_id), None)
+    if found is None:
+        raise CliError(f"no memory entry {entry_id!r} in {store.root}")
+    _json_out(found)
+
+
+@memory_app.command("retire")
+@_guard
+def memory_retire(
+    entry_id: str = typer.Argument(..., metavar="ID"),
+    reason: str = typer.Option(..., "--reason", help="Why this entry should no longer be used."),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+) -> None:
+    """Stop using an entry. It stays on file, marked retired with the reason."""
+    store = _memory_store(runs_root, memory_root)
+    if store.retire(entry_id, reason) is None:
+        raise CliError(f"no memory entry {entry_id!r} in {store.root}")
+    out.print(f"retired {entry_id}")
+
+
+@memory_app.command("prune")
+@_guard
+def memory_prune(runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT) -> None:
+    """Mark entries that are past their expiry date as expired."""
+    expired = _memory_store(runs_root, memory_root).prune()
+    out.print(f"expired {len(expired)} entr{'y' if len(expired) == 1 else 'ies'}" + (": " + ", ".join(expired) if expired else ""))
 
 
 # --------------------------------------------------------------------------- #

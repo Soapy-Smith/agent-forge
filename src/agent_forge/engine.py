@@ -31,12 +31,22 @@ from agent_forge.runtime.contracts import (
     validate_inputs,
     verify_manifest,
 )
+from agent_forge.runtime.corpus import CorpusIndex
 from agent_forge.runtime.gates import GateRunner
 from agent_forge.runtime.graph import Graph, GraphError, GraphNode, GraphRunner, NodeOutcome
 from agent_forge.runtime.harness import Harness, register_builtin_tools
 from agent_forge.runtime.host import HostInputRequired, HostLLM, pending_requests
 from agent_forge.runtime.llm import LLMClient, MockProvider, load_models_config
 from agent_forge.runtime.loop import run_bounded_loop, serialise_output
+from agent_forge.runtime.memory import (
+    DecisionLog,
+    MemoryStore,
+    Proposals,
+    corpus_fingerprint,
+    default_memory_root,
+    register_memory_tools,
+    settle_run_memory,
+)
 from agent_forge.runtime.state import RunStore, now_iso, read_state, stable_hash
 
 LOOP_KEYS = (
@@ -83,6 +93,7 @@ class RunResult:
     reason: str = ""
     defects: list[dict[str, Any]] = field(default_factory=list)  # run-level defects (integrity, final check)
     pending: list[dict[str, Any]] = field(default_factory=list)  # host mode: model requests awaiting an answer
+    memory: dict[str, Any] = field(default_factory=dict)  # what became of this run's memory proposals
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,7 +101,7 @@ class RunResult:
             "final_node": self.final_node, "output": self.output, "nodes": self.nodes,
             "budget": self.budget, "executed": self.executed, "reused": self.reused,
             "skipped": self.skipped, "reason": self.reason, "defects": self.defects,
-            "pending": self.pending,
+            "pending": self.pending, "memory": self.memory,
             "approval_package": str(self.approval_package) if self.approval_package else None,
         }
 
@@ -261,6 +272,8 @@ async def run_workflow(
     max_resumes: int | None = None,
     tool_budget: int | None = None,
     host: bool | None = None,
+    memory_root: Path | None = None,
+    use_memory: bool = True,
 ) -> RunResult:
     """Run (or resume) a workflow pack end to end and return its terminal RunResult.
 
@@ -300,6 +313,7 @@ async def run_workflow(
         profile = profile if profile is not None else saved.get("profile")
         tool_budget = tool_budget if tool_budget is not None else saved.get("tool_budget")
         host = host if host is not None else bool(saved.get("host"))
+        memory_root = memory_root if memory_root is not None else (Path(saved["memory_root"]) if saved.get("memory_root") else None)
     elif run_id and (runs_root / run_id / "state.json").exists():
         raise EngineError(f"run {run_id!r} already exists under {runs_root}; resume it or choose another run id")
 
@@ -365,7 +379,8 @@ async def run_workflow(
 
     config = {"corpus_dir": _path_str(corpus_dir), "policy_path": _path_str(policy_path),
               "models_path": _path_str(models_path), "profile": profile,
-              "tool_budget": int(tool_budget) if tool_budget is not None else None, "host": bool(host)}
+              "tool_budget": int(tool_budget) if tool_budget is not None else None, "host": bool(host),
+              "memory_root": _path_str(memory_root)}
     store.update_state(
         status="RUNNING", reason="", workflow=contract.name, workflow_version=contract.version,
         workflow_dir=str(workflow_dir), inputs=inputs, manifest=manifest, started_at=now_iso(),
@@ -383,6 +398,7 @@ async def run_workflow(
             manifest=manifest, budget=budget, inputs=inputs, resume=resume, retry_blocked=retry_blocked,
             force=force, models_path=models_path, profile=profile, llm=llm, provider=provider,
             corpus_dir=corpus_dir, max_parallel=max_parallel, host=bool(host),
+            memory_root=(memory_root or default_memory_root(runs_root)) if use_memory else None,
         )
     except Exception as exc:
         # An engine failure must not leave the run "RUNNING" forever. (BaseExceptions such as
@@ -399,6 +415,7 @@ async def _run(
     policy: Any, manifest: dict[str, str], budget: T.Budget, inputs: dict[str, Any], resume: bool,
     retry_blocked: bool, force: set[str] | None, models_path: Path | None, profile: str | None,
     llm: T.LLM | None, provider: Any, corpus_dir: Path | None, max_parallel: int, host: bool = False,
+    memory_root: Path | None = None,
 ) -> RunResult:
     tracer = store.tracer
     approved = store.load_state()["approved_tools"]
@@ -435,6 +452,23 @@ async def _run(
                       gates=gates, budget=budget, tracer=tracer, run_id=store.run_id, manifest=manifest,
                       approved_tools=approved)
     register_builtin_tools(harness, corpus_dir=corpus_dir)
+    # Decisions (per run) and memory (across runs). A workflow reads or proposes memory only as far as
+    # its contract's `memory` section allows; proposals are committed only if this run is accepted.
+    corpus_path = Path(corpus_dir).resolve() if corpus_dir else workflow_dir / "corpus"
+    fingerprint = corpus_fingerprint(CorpusIndex(corpus_path).refresh().documents) if corpus_path.is_dir() else ""
+    scopes = {"global": "global", "workflow": f"workflow:{contract.name}"}
+    if fingerprint:
+        scopes["corpus"] = f"corpus:{fingerprint}"
+    wants_memory = bool(contract.memory.read or contract.memory.write)
+    mem_store = MemoryStore(memory_root) if (memory_root is not None and wants_memory) else None
+    proposals = Proposals(store.run_dir)
+    if (proposals.outcome() or {}).get("status") == "discarded":
+        proposals.done_path.unlink(missing_ok=True)  # a resumed run gets to propose again
+    register_memory_tools(harness, decisions=DecisionLog(store.run_dir), proposals=proposals, store=mem_store,
+                          spec=contract.memory, scopes=scopes, conditions={"corpus_fingerprint": fingerprint},
+                          tracer=tracer)
+    store.update_state(memory={"root": str(mem_store.root) if mem_store else None, "scopes": scopes,
+                               "corpus_fingerprint": fingerprint})
     # A node may not overwrite another node's declared artifacts (ARTIFACT_NOT_OWNED).
     harness.register_artifact_owners({n.id: list(n.artifacts.values()) for n in spec.nodes if n.artifacts})
     store.init_git()
@@ -690,6 +724,7 @@ async def _run(
                        run_defects=result.defects,
                        host_pending=list(host_llm.raised) if host_llm and status == "AWAITING_MODEL" else [])
     result.pending = pending_requests(store) if status == "AWAITING_MODEL" else []
+    result.memory = settle_run_memory(store.run_dir, store.load_state(), status, tracer)
     result.approval_package = build_approval_package(
         store, contract=contract, workflow=spec, result=result_dict, manifest=manifest,
         redact_patterns=policy.redact_patterns,

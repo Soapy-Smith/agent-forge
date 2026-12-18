@@ -1,6 +1,6 @@
 [project]
 name = "agent-forge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Model-agnostic, file-system-backed agent runtime: contracts, deterministic gates, bounded repair loops, typed DAGs, audit trails, CLI + MCP server."
 readme = "README.md"
 requires-python = ">=3.11"

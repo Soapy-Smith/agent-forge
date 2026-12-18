@@ -49,6 +49,14 @@ Use `agent-forge run verified_brief --source file.pdf ...` to convert documents 
 Tables in PDFs often extract as run-together text; a sentence fused to a table cell cannot be
 quoted as a whole sentence, so the gate will ask for a different quote.
 
+## What carries over between runs
+
+After an accepted run, the searches whose passages were actually cited are stored as lessons tied to
+this exact set of documents. A later run on the same documents adds up to three of them to its
+search plan; `evidence/<branch>.retrieval.json` shows which (`remembered`, `memory_ids`). Claims are
+never remembered, only searches, so nothing skips the quote check. Inside a run, a repair request
+lists the quotes the gate already rejected. Details: `docs/MEMORY.md`.
+
 ## Measuring the pack
 
 `agent-forge eval verified_brief` runs `eval_suite/suite.yaml`: eleven cases, each labelled with

@@ -37,6 +37,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from agent_forge.runtime.memory import DecisionLog
 from agent_forge.runtime.state import RunStore, atomic_write_text, stable_hash
 from agent_forge.runtime.types import (
     LLM,
@@ -212,6 +213,7 @@ async def run_bounded_loop(
     # parallel nodes from committing or wiping each other's in-flight files. Off by default (whole workspace);
     # the engine turns it on for multi-node workflows.
     scope = (sorted(set(node.artifacts.values())) or None) if scope_to_artifacts else None
+    decisions = DecisionLog(store.run_dir)
     st = _LoopState(role=node.role)
     round_start = 0  # number of attempts made in earlier rounds; this round may add max_attempts more
     if has_loop_record and loop_state == RUNNING:
@@ -296,6 +298,9 @@ async def run_bounded_loop(
             run_id=store.run_id, node_id=node.id, attempt=n, inputs=inputs, workspace=workspace, llm=llm,
             harness=harness, contract=contract, role=st.role, defects=list(st.prev_defects),
             previous_output=st.prev_output, tracer=tracer,
+            # Everything this node has already established or ruled out in this run, not just the last
+            # attempt's defects: a retry (or a run resumed later) must not rediscover a rejected idea.
+            extra={"decisions": decisions.read(node_id=node.id)},
         )
         try:
             outcome = await _run_attempt(
@@ -343,6 +348,18 @@ async def run_bounded_loop(
                 error=outcome.error, cost_usd=cost,
             )
         )
+        if outcome.decision == Decision.ALLOW and outcome.terminal_reason is None:
+            decisions.append("confirmed", f"the output of {node.id} passed every gate on attempt {n}",
+                             node_id=node.id, attempt=n, source="runtime", data={"checkpoint": sha})
+        elif outcome.defects:
+            listed = "; ".join(f"{d.code} at {d.location or '-'}" for d in outcome.defects[:12])
+            decisions.append(
+                "rejected", f"attempt {n} of {node.id} was rejected: {listed}", node_id=node.id, attempt=n,
+                source="runtime",
+                data={"decision": outcome.decision.value, "kept": kept,
+                      "defects": [{"code": d.code, "location": d.location, "message": d.message[:300]}
+                                  for d in outcome.defects[:30]]},
+            )
         st.prev_defects = list(outcome.defects)
         if outcome.has_output:
             st.prev_output = outcome.output

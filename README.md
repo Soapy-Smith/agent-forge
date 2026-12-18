@@ -69,6 +69,15 @@ A run pauses with status `AWAITING_MODEL` (exit code 5) and hands over the exact
 schema; a rejected answer comes back as a repair request with the gate's defect list. Attempts are
 still counted by the runtime. See [docs/HOST_MODE.md](docs/HOST_MODE.md).
 
+## Memory and decision records
+
+Every run keeps a decision record (what was confirmed, rejected or left unverified, attempt by
+attempt), and a repair attempt is told what earlier attempts already lost. Across runs, a pack can
+remember lessons, but only as proposals: they are committed when the run is accepted or approved,
+and dropped when it is not. Each entry carries the run it came from, an expiry date, and the
+conditions under which it still applies. `agent-forge memory list|show|retire|prune` inspects the
+store; `--no-memory` switches it off. See [docs/MEMORY.md](docs/MEMORY.md).
+
 ### Use your own documents
 
 ```bash

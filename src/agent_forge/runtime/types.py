@@ -154,6 +154,21 @@ class ApprovalSpec(BaseModel):
     high_consequence_tools: list[str] = Field(default_factory=list)  # tools that pause for approval
 
 
+class MemorySpec(BaseModel):
+    """What a workflow may read from and propose to the cross-run memory store. Default: nothing.
+
+    Scopes are symbolic: "global", "workflow" (this workflow only) and "corpus" (this exact corpus:
+    entries stop applying the moment a corpus file changes).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    read: list[Literal["global", "workflow", "corpus"]] = Field(default_factory=list)
+    write: list[Literal["global", "workflow", "corpus"]] = Field(default_factory=list)
+    max_proposals: int = 20  # per run
+    ttl_days: int | None = 90  # default lifetime of an entry; None = until retired
+
+
 class Contract(BaseModel):
     """Declarative definition of a workflow's boundaries. Loaded from contract.yaml."""
 
@@ -182,6 +197,7 @@ class Contract(BaseModel):
     # Fail-closed default: a node for which no PreStop gate matches is denied ("nothing decided it is
     # done"). Set true only for packs that deliberately ship an ungated node.
     allow_ungated_nodes: bool = False
+    memory: MemorySpec = Field(default_factory=MemorySpec)
 
 
 class NodeSpec(BaseModel):

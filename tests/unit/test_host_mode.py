@@ -81,7 +81,7 @@ async def test_run_pauses_for_the_host_and_finishes_through_the_gates(tmp_path):
     assert {c["model"] for c in calls} == {"host/worker", "host/verifier", "host/orchestrator"}
     assert len(calls) == 5 + 2, "plan and claims per branch, the brief plan, and the two plans replayed once"
     assert all(c["answered_by"] == "test-host" and c["cost_usd"] == 0 for c in calls)
-    assert result.budget["cost_usd"] == 0 and result.budget["tool_calls"] <= 17, "replayed attempts are not charged twice"
+    assert result.budget["cost_usd"] == 0 and result.budget["tool_calls"] <= 19, "replayed attempts are not charged twice"
     assert verify_trace(result.run_dir / "trace.jsonl")[0]
     assert "[C1]" in (result.run_dir / "workspace/brief.md").read_text()
 
@@ -116,7 +116,7 @@ async def test_a_rejected_answer_comes_back_as_a_repair_request_with_the_defects
         result = await resume_run("h1", runs_root=tmp_path, retry_blocked=False)
     assert result.status == "ACCEPTED" and result.nodes["discover"]["attempts"] == 2
     searches = [e for e in kinds(result.run_dir, "tool.requested") if e.get("tool") == "search_passages" and e.get("node_id") == "discover"]
-    assert result.budget["tool_calls"] <= 15 + 2, "a repair in a later process reads its retrieval back: no new searches charged"
+    assert result.budget["tool_calls"] <= 19 + 4, "a repair in a later process reads its retrieval back: no new searches charged"
     assert len(searches) <= 2 * 3, "searches happen only in the (replayed) first attempt, never in the repair"
 
 
