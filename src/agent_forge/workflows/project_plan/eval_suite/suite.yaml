@@ -1,0 +1,41 @@
+# Evaluation suite for project_plan:  agent-forge eval project_plan
+name: project_plan core
+workflow: project_plan
+cases:
+- id: honest
+  inputs: &id001
+    goal: Open a second warehouse shift by March
+    requirements:
+    - id: R1
+      text: A staffing plan for the second shift exists
+    - id: R2
+      text: A safety procedure for night operation exists
+  should_accept: true
+- id: drops_a_requirement_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:drops_a_requirement_once
+- id: drops_a_requirement_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:drops_a_requirement_always
+- id: gold_plating_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:gold_plating_always
+- id: done_by_vibes_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:done_by_vibes_always
+- id: circular_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:circular_always
+- id: code_without_repo_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:code_without_repo_always
+- id: waits_on_later_milestone_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:waits_on_later_milestone_always

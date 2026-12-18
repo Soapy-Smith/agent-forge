@@ -35,7 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .state import atomic_write_text, now_iso, read_state
 
-__all__ = ["FactoryError", "Line", "LineConfig", "StopRules", "add_job", "init_line", "restart_line", "retry_job", "run_line"]
+__all__ = ["FactoryError", "Line", "LineConfig", "StopRules", "add_job", "init_line", "reset_jobs", "restart_line", "retry_job", "run_line"]
 
 JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 PASSED = {"ACCEPTED", "APPROVED"}
@@ -268,6 +268,33 @@ def retry_job(line: Line, job_id: str, reviewer: str) -> dict[str, Any]:
             state["jobs"][other.id] = {"state": "queued"}
     line.save(state)
     return state["jobs"][job_id]
+
+
+def reset_jobs(line: Line, job_ids: list[str], reason: str) -> list[str]:
+    """Put jobs back in the queue because their work is out of date, together with every job that depends on them.
+
+    Unlike :func:`retry_job` this is not about failure: the jobs' specification changed (a requirement
+    was edited, the plan was replaced). Earlier run directories are kept aside. Returns the reset ids.
+    """
+    jobs = {j.id: j for j in line.jobs()}
+    todo, seen = list(job_ids), []
+    while todo:
+        jid = todo.pop()
+        if jid in seen or jid not in jobs:
+            continue
+        seen.append(jid)
+        todo += [other.id for other in jobs.values() if jid in other.after]
+    state = line.refresh()
+    for jid in seen:
+        rec = state["jobs"].get(jid) or {"state": "queued"}
+        run_dir = line.runs / jid
+        n = int(rec.get("resets") or 0) + 1
+        if run_dir.exists():
+            run_dir.rename(line.runs / f"_{jid}.stale{n}")
+        state["jobs"][jid] = {"state": "queued", "resets": n, "reset_reason": reason, "reset_at": now_iso(),
+                              "retries": rec.get("retries", 0)}
+    line.save(state)
+    return sorted(seen)
 
 
 # --------------------------------------------------------------------------- #

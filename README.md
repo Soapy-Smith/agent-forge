@@ -120,6 +120,15 @@ pack's eval suite must still catch its known bad cases (the canary). The line st
 too many failures or at its cost cap and waits for a person. It never approves, never retries on its
 own, and lists everything that needs a human in an inbox. See [docs/FACTORY.md](docs/FACTORY.md).
 
+## Project layer
+
+`agent-forge project` manages a whole project. A goal and its requirements become a plan that a gate
+checks (every requirement served, every task traced and checkable) and a person approves. The plan
+runs milestone by milestone as gated tasks: cited briefs, tested code changes, and documents checked
+against acceptance criteria. Status is computed from run records, so "done" only ever means the
+gates passed and the required people signed. When a requirement changes, exactly the affected work
+is run again and the sign-offs that covered it are withdrawn. See [docs/PROJECT.md](docs/PROJECT.md).
+
 ### Use your own documents
 
 ```bash

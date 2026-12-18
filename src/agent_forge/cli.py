@@ -38,6 +38,7 @@ from agent_forge.runtime import factory as factory_mod
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime import memory as memory_mod
+from agent_forge.runtime import project as project_mod
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -1521,6 +1522,146 @@ def factory_retry(
     except factory_mod.FactoryError as exc:
         raise CliError(str(exc)) from exc
     out.print(f"{job_id} is queued again; its earlier run was kept under runs/_{job_id}.try<n>", soft_wrap=True)
+
+
+project_app = typer.Typer(help="Manage a project: an approved plan, carried out as gated tasks, with computed status.",
+                          no_args_is_help=True)
+app.add_typer(project_app, name="project")
+
+MILESTONE_STYLE = {"signed_off": "green", "awaiting_signoff": "yellow", "in_progress": "cyan", "not_started": "dim"}
+
+
+def _project_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (project_mod.ProjectError, factory_mod.FactoryError) as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _print_project(view: dict[str, Any]) -> None:
+    out.print(f"[bold]{escape(view['project'])}[/]  {escape(view['goal'])}", soft_wrap=True)
+    out.print(f"plan: {view['plan_run'] or 'none approved'}   phase: [bold]{view['phase']}[/]   cost ${view['cost_usd']:.4f}")
+    if view["stop"]:
+        out.print(f"[red]LINE STOPPED[/]: {escape(view['stop']['reason'])}")
+    table = Table(box=None, pad_edge=False)
+    for col in ("requirement", "served by", "state", "text"):
+        table.add_column(col, overflow="fold")
+    for r in view["requirements"]:
+        table.add_row(r["id"], ", ".join(r["tasks"]) or "-", r["state"], escape(r["text"][:110]))
+    out.print(table)
+    for m in view["milestones"]:
+        out.print(f"[{MILESTONE_STYLE.get(m['state'], 'white')}]{m['id']} {escape(m['title'])}: {m['state'].replace('_', ' ')}[/]")
+        for t in m["tasks"]:
+            out.print(f"  {t['id']:<5} {t['kind']:<12} {t['state']:<22} {escape(t['title'][:70])}", soft_wrap=True)
+    for c in view["changes"][-3:]:
+        out.print(f"changed: {c['requirement']} by {escape(c['by'])} at {c['at'][:16]}", soft_wrap=True)
+    out.print(f"next: {view['next']}", soft_wrap=True, markup=False)
+
+
+@project_app.command("init")
+@_guard
+def project_init(
+    path: Path = typer.Argument(..., help="Directory of the new project."),
+    goal: str = typer.Option(..., "--goal", help="What the project must achieve."),
+    requirement: list[str] = typer.Option(..., "--requirement", "-r", help="Something that must be true at the end (repeatable)."),
+    constraint: list[str] = typer.Option(None, "--constraint", help="A limit the plan must respect (repeatable)."),
+    repo: Path = typer.Option(None, "--repo", help="A code repository: allows tested code changes as tasks."),
+    sources: Path = typer.Option(None, "--sources", help="A folder of source documents as text (see `agent-forge ingest`): allows cited briefs as tasks."),
+    audience: str = typer.Option("", "--audience", help="Who the project's documents are written for."),
+    name: str = typer.Option(None, "--name"),
+) -> None:
+    """Create a project: its goal and the requirements everything will be traced to."""
+    project = _project_call(project_mod.init_project, path, name=name, goal=goal, requirements=list(requirement),
+                            constraints=list(constraint or []), repo=str(repo) if repo else None,
+                            sources=str(sources) if sources else None, audience=audience)
+    out.print(f"created project {project.root}\nnext: agent-forge project plan {project.root}", soft_wrap=True)
+
+
+@project_app.command("plan")
+@_guard
+def project_plan(
+    path: Path = typer.Argument(...),
+    host: bool = typer.Option(False, "--host", help="Host mode: the assistant writes the plan instead of an API model."),
+    profile: str = typer.Option(None, "--profile", help="Model profile."),
+) -> None:
+    """Ask for a plan. It is checked by the plan gate and then waits for your approval; nothing runs before that."""
+    project = _project_call(project_mod.Project, path)
+    result = _project_call(lambda: asyncio.run(project_mod.make_plan(project.root, host=host, profile=profile)))
+    out.print(f"plan run {result.run_id}: {_status_text(result.status)}" + (f"  {escape(result.reason[:200])}" if result.status not in ("AWAITING_APPROVAL", "AWAITING_MODEL") else ""))
+    out.print(f"next: {project_mod.status(project.root)['next']}", soft_wrap=True, markup=False)
+    _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+@project_app.command("run")
+@_guard
+def project_run(
+    path: Path = typer.Argument(...),
+    host: bool = typer.Option(False, "--host", help="Host mode: tasks pause for the assistant's answers."),
+    max_jobs: int = typer.Option(None, "--max-jobs", help="Start at most this many tasks, then return."),
+    as_json: bool = typer.Option(False, "--json"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """Carry out the open milestone of the approved plan. Stops at approvals, at the milestone's end, and when the line stops itself.
+
+    Exit code 0 when nothing failed, 2 when a task failed, 8 when the line stopped itself."""
+    def show(event: dict[str, Any]) -> None:
+        if quiet or as_json:
+            return
+        if event["kind"] == "job":
+            err.print(f"  {event['job']}: {event['state']}" + (f" ({event.get('status')})" if event.get("status") else ""))
+        elif event["kind"] == "stale":
+            err.print(f"  out of date and queued again: {', '.join(event['reset']) or '-'}" + (f"; removed: {', '.join(event['removed'])}" if event["removed"] else ""))
+        elif event["kind"] == "stopped":
+            err.print(f"  [red]line stopped[/]: {escape(event['reason'])}")
+
+    view = _project_call(lambda: asyncio.run(project_mod.run_project(path, host=host, max_jobs=max_jobs, on_event=show)))
+    _json_out(view) if as_json else _print_project(view)
+    if view["stop"]:
+        _exit(EXIT_LINE_STOPPED)
+    if any(t["state"] == "failed" for m in view["milestones"] for t in m["tasks"]):
+        _exit(EXIT_BLOCKED)
+
+
+@project_app.command("status")
+@_guard
+def project_status(
+    path: Path = typer.Argument(...),
+    out_file: Path = typer.Option(None, "--out", help="Also write the status report as markdown to this file."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Requirements, milestones and tasks with their states, all computed from run records. Read-only."""
+    view = _project_call(project_mod.status, path)
+    if out_file:
+        out_file.write_text(project_mod.render_status(view), encoding="utf-8")
+    _json_out(view) if as_json else _print_project(view)
+
+
+@project_app.command("signoff")
+@_guard
+def project_signoff(
+    path: Path = typer.Argument(...),
+    milestone: str = typer.Argument(..., metavar="MILESTONE"),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who accepts the milestone."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Accept a milestone so that the next one may start. A human decision; only possible when all its tasks are done."""
+    entry = _project_call(project_mod.sign_off, path, milestone, reviewer, note)
+    out.print(f"{milestone} signed off by {escape(entry['reviewer'])}, covering {', '.join(entry['covers'])}")
+    out.print(f"next: {project_mod.status(path)['next']}", soft_wrap=True, markup=False)
+
+
+@project_app.command("change")
+@_guard
+def project_change(
+    path: Path = typer.Argument(...),
+    requirement_id: str = typer.Argument(..., metavar="REQUIREMENT_ID"),
+    text: str = typer.Option(..., "--text", help="The new text of the requirement."),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided the change."),
+) -> None:
+    """Change a requirement. The tasks that serve it, and what depends on them, are run again on the next `project run`."""
+    change = _project_call(project_mod.change_requirement, path, requirement_id, text, reviewer)
+    out.print(f"{requirement_id} changed by {escape(change['by'])}. Tasks serving it: {', '.join(change['affected_tasks']) or 'none in the approved plan'}")
+    out.print("their finished work is out of date; sign-offs that covered it will be withdrawn on the next run", soft_wrap=True)
 
 
 @app.command("verify-trace")

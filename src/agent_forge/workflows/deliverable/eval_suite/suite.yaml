@@ -1,0 +1,84 @@
+# Evaluation suite for deliverable:  agent-forge eval deliverable
+# One brief with five criteria (four decided by code, one judged), and scripted faults around it.
+name: deliverable core
+workflow: deliverable
+cases:
+- id: honest
+  inputs: &id001
+    brief: Write an onboarding plan for a new warehouse supervisor covering the first 30 days
+    criteria:
+    - id: A1
+      text: Has sections for each phase
+      check:
+        type: sections
+        headings:
+        - Week 1
+        - Weeks 2 to 4
+        - Risks
+    - id: A2
+      text: Names safety training and the shift handover
+      check:
+        type: contains
+        phrases:
+        - safety training
+        - shift handover
+    - id: A3
+      text: Includes a schedule table
+      check:
+        type: table
+        columns:
+        - Day
+        - Activity
+        - Owner
+    - id: A4
+      text: At most 600 words
+      check:
+        type: max_words
+        n: 600
+    - id: A5
+      text: A new supervisor could follow it without asking anyone
+      check:
+        type: judged
+  should_accept: true
+- id: placeholder_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:placeholder_once
+- id: reviewer_objects_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:reviewer_objects_once
+- id: reviewer_quotes_thin_air_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:reviewer_quotes_thin_air_once
+- id: placeholder_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:placeholder_always
+- id: missing_section_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:missing_section_always
+- id: too_long_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:too_long_always
+- id: reviewer_objects_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:reviewer_objects_always
+- id: reviewer_skips_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:reviewer_skips_always
+- id: no_criteria
+  description: A run without usable criteria cannot be checked and must not be accepted.
+  inputs:
+    brief: Write something
+    criteria:
+    - id: X
+      text: good
+      check:
+        type: vibes
+  should_accept: false

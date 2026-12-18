@@ -1,0 +1,36 @@
+name: deliverable
+final_node: package
+nodes:
+  - id: draft
+    worker: workers/steps.py:draft
+    kind: bounded
+    role: worker
+    output_schema: workers/steps.py:Deliverable
+    artifacts: {deliverable: deliverable.md}
+    brief:
+      objective: Write the document the brief asks for so that every acceptance criterion is met.
+      deliverable: A title and the body in markdown.
+      done_when:
+        - Every acceptance criterion is met.
+        - Anything the brief did not settle is either left out or listed as an assumption.
+      out_of_scope:
+        - Inventing figures, names, dates or sources.
+  - id: review
+    worker: workers/steps.py:review
+    kind: review
+    reviews: [draft]
+    depends_on: [draft]
+    role: verifier
+    input_keys: [brief, criteria]
+    max_review_rounds: 1
+    artifacts: {review: review.json}
+    brief:
+      objective: Decide, for each criterion that needs judgement, whether the document meets it.
+      deliverable: One verdict per criterion, each with the passage it rests on.
+      out_of_scope:
+        - Criteria that code checks, style preferences, and rewriting the document.
+  - id: package
+    worker: workers/steps.py:package
+    depends_on: [draft, review]
+    kind: script
+    artifacts: {acceptance: acceptance.md}
