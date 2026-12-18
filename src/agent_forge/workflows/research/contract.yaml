@@ -1,0 +1,55 @@
+# research - findings from outside sources, each tied to a source and re-checked by a second agent.
+name: research
+version: 0.1.0
+description: >
+  Answer a list of questions from outside sources (the web). A researcher returns short findings,
+  each with the page it came from, its publisher and date, the day it was read, and a few words
+  quoted from the page. Code checks the form: every question is answered or recorded as a gap,
+  every finding has a usable source, figures in a statement appear in its quote. A second agent,
+  given only the findings, opens each source again and says whether the page supports the
+  statement; a finding it does not confirm goes back to the researcher or is dropped.
+  The web access belongs to the agent that answers, not to this runtime: the gates cannot open a
+  page. They prove the form and that a second agent reported confirming each source. They do not
+  prove that a source is right.
+
+inputs:
+  questions:    {type: array,   required: true, description: The questions to answer (strings).}
+  purpose:      {type: string,  required: false, default: "", description: What the findings will be used for.}
+  min_sources:  {type: integer, required: false, default: 1, description: Independent sites needed per answered question.}
+  max_findings: {type: integer, required: false, default: 20, description: Upper limit on findings.}
+
+required_outputs:
+  - {name: notes,   path: notes.md,     description: The findings by question, with sources, dates, quotes and the check result.}
+  - {name: sources, path: sources.json, description: The same findings and checks as data.}
+
+allowed_tools: [write_file, read_file]
+forbidden_actions: ["tool:fetch_url", "network:*"]
+
+max_attempts: 3
+tool_budget: 24
+cost_cap_usd: 2.00
+timeout_s: 900
+
+immutable_paths: [contract.yaml, workflow.yaml, "evals/**", "workers/**", mock.py]
+
+gates:
+  PreToolUse:
+    - {name: no_secrets_in_writes, type: builtin, target: no_secrets, matcher: "^write_file$"}
+  PreStop:
+    - {name: verify_findings, type: python, target: "evals/verify.py:investigate", matcher: "^investigate$"}
+    - {name: verify_check,    type: python, target: "evals/verify.py:check",       matcher: "^check$"}
+    - {name: verify_package,  type: python, target: "evals/verify.py:packaged",    matcher: "^package$"}
+    - {name: outputs_exist, type: builtin, target: required_outputs_exist, matcher: "^package$", config: {use_contract_outputs: true}}
+
+definition_of_done:
+  - "The run was given usable questions (QUESTIONS_INVALID)."
+  - "Every question has a finding or a recorded gap, and enough independent sites (QUESTION_UNANSWERED, TOO_FEW_SOURCES)."
+  - "Every finding names a usable source, its publisher, when it was read, and quotes at most 14 words of it (URL_INVALID, SOURCE_INCOMPLETE, DATE_INVALID, EXCERPT_MISSING, EXCERPT_TOO_LONG)."
+  - "Every figure in a statement appears in its quote (FIGURE_NOT_IN_EXCERPT)."
+  - "A second agent checked every finding against its source and described what it saw (CHECK_INCOMPLETE, CHECK_UNKNOWN, CHECK_NOT_GROUNDED)."
+  - "No finding the checker could not confirm is still present unchanged (CHECK_FINDING_UNRESOLVED)."
+  - "notes.md and sources.json record exactly the accepted findings, all confirmed (REPORT_INVALID)."
+
+approval:
+  required: false
+  high_consequence_tools: []

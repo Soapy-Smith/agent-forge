@@ -277,6 +277,8 @@ async def run_workflow(
     max_resumes: int | None = None,
     tool_budget: int | None = None,
     host: bool | None = None,
+    separate_agents: bool | None = None,
+    manager: str | None = None,
     memory_root: Path | None = None,
     use_memory: bool = True,
 ) -> RunResult:
@@ -318,6 +320,8 @@ async def run_workflow(
         profile = profile if profile is not None else saved.get("profile")
         tool_budget = tool_budget if tool_budget is not None else saved.get("tool_budget")
         host = host if host is not None else bool(saved.get("host"))
+        separate_agents = separate_agents if separate_agents is not None else bool(saved.get("separate_agents"))
+        manager = manager if manager is not None else saved.get("manager")
         memory_root = memory_root if memory_root is not None else (Path(saved["memory_root"]) if saved.get("memory_root") else None)
     elif run_id and (runs_root / run_id / "state.json").exists():
         raise EngineError(f"run {run_id!r} already exists under {runs_root}; resume it or choose another run id")
@@ -385,6 +389,7 @@ async def run_workflow(
     config = {"corpus_dir": _path_str(corpus_dir), "policy_path": _path_str(policy_path),
               "models_path": _path_str(models_path), "profile": profile,
               "tool_budget": int(tool_budget) if tool_budget is not None else None, "host": bool(host),
+              "separate_agents": bool(separate_agents) and bool(host), "manager": (manager or "") if separate_agents else "",
               "memory_root": _path_str(memory_root)}
     store.update_state(
         status="RUNNING", reason="", workflow=contract.name, workflow_version=contract.version,
@@ -437,6 +442,10 @@ async def _run(
         # request file; the answer is read back on resume. Gates, budgets and the loop are unchanged.
         llm = host_llm = HostLLM(store, tracer)
         tracer.emit("run.host_mode", note="model calls are answered by the host assistant, not a provider")
+        if (store.load_state().get("config") or {}).get("separate_agents"):
+            tracer.emit("run.separate_agents", manager=(store.load_state().get("config") or {}).get("manager") or "",
+                        note="each node must be answered by a different named agent; the names are declared by the "
+                             "manager and cannot be verified by this process")
     if llm is None:
         cfg = load_models_config(models_path)
         mock_provider = None

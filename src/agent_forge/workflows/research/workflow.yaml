@@ -1,0 +1,37 @@
+name: research
+final_node: package
+nodes:
+  - id: investigate
+    worker: workers/steps.py:investigate
+    kind: bounded
+    role: worker
+    output_schema: workers/steps.py:Findings
+    artifacts: {findings: findings.json}
+    brief:
+      objective: Answer each question from outside sources you open yourself.
+      deliverable: Short findings, each with its source, dates and a few quoted words; a gap for what you could not establish.
+      done_when:
+        - Every question has at least one finding or a gap that says what could not be found.
+        - Every statement says only what its source says.
+      out_of_scope:
+        - Statements from memory without a source you opened.
+        - Copying more than a few words from any page.
+  - id: check
+    worker: workers/steps.py:check
+    kind: review
+    reviews: [investigate]
+    depends_on: [investigate]
+    role: verifier
+    input_keys: [questions]
+    max_review_rounds: 1
+    artifacts: {check: check.json}
+    brief:
+      objective: Open the source of each finding yourself and decide whether the page supports the statement.
+      deliverable: One verdict per finding, each with what you saw on the page in your own words.
+      out_of_scope:
+        - Finding better sources, rewriting statements, and judging findings you were not given.
+  - id: package
+    worker: workers/steps.py:package
+    depends_on: [investigate, check]
+    kind: script
+    artifacts: {notes: notes.md, sources: sources.json}

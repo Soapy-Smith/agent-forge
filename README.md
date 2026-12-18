@@ -129,6 +129,14 @@ against acceptance criteria. Status is computed from run records, so "done" only
 gates passed and the required people signed. When a requirement changes, exactly the affected work
 is run again and the sign-offs that covered it are withdrawn. See [docs/PROJECT.md](docs/PROJECT.md).
 
+### A team of separate agents, and research
+
+In host mode, `--separate-agents` makes each role's answer come from a different named agent: the
+manager hands out work orders written by the runtime and answers for no role
+([docs/TEAM.md](docs/TEAM.md)). The `research` pack is the team's R&D worker: findings from outside
+sources, each with its page, dates and a short quote, opened again by a second agent before they are
+passed on ([docs/RESEARCH.md](docs/RESEARCH.md)).
+
 ### Use your own documents
 
 ```bash

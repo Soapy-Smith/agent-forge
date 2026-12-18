@@ -42,7 +42,7 @@ __all__ = ["Project", "ProjectError", "change_requirement", "init_project", "mak
            "sign_off", "status"]
 
 #: the file of a finished task that later tasks may build on
-PRIMARY_OUTPUT = {"deliverable": "deliverable.md", "brief": "brief.md", "code": "report.md"}
+PRIMARY_OUTPUT = {"deliverable": "deliverable.md", "brief": "brief.md", "code": "report.md", "research": "notes.md"}
 _RID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,15}$")
 
 
@@ -71,6 +71,8 @@ class ProjectConfig(BaseModel):
     # Reference files the owner supplies (research notes, facts, house rules). Every document task is
     # shown them as context. They are the owner's material: the gates do not check what they say.
     references: list[str] = Field(default_factory=list)
+    # The agents that answer can open web pages: allows research tasks. The runtime itself never goes online.
+    web_research: bool = False
     max_tasks: int = 12
     max_parallel: int = 2
 
@@ -120,7 +122,7 @@ class Project:
     def plan_inputs(self) -> dict[str, Any]:
         cfg = self.config()
         return {"goal": cfg.goal, "requirements": [r.model_dump() for r in cfg.requirements], "constraints": cfg.constraints,
-                "has_repo": bool(cfg.repo), "has_sources": bool(cfg.sources), "max_tasks": cfg.max_tasks}
+                "has_repo": bool(cfg.repo), "has_sources": bool(cfg.sources), "has_web": bool(cfg.web_research), "max_tasks": cfg.max_tasks}
 
     # ---- the plan -------------------------------------------------------------------------------- #
 
@@ -153,7 +155,7 @@ class Project:
 
 def init_project(root: Path, *, name: str | None, goal: str, requirements: list[str], constraints: list[str] | None = None,
                  repo: str | None = None, sources: str | None = None, audience: str = "",
-                 references: list[str] | None = None) -> Project:
+                 references: list[str] | None = None, web_research: bool = False) -> Project:
     root = Path(root)
     if (root / "project.yaml").exists():
         raise ProjectError(f"{root} already is a project")
@@ -170,19 +172,21 @@ def init_project(root: Path, *, name: str | None, goal: str, requirements: list[
         name=name or root.name, goal=goal.strip(), audience=audience, constraints=list(constraints or []),
         requirements=[Requirement(id=f"R{i}", text=t.strip()) for i, t in enumerate(requirements, 1)],
         repo=str(Path(repo).resolve()) if repo else None, sources=str(Path(sources).resolve()) if sources else None,
-        references=[str(Path(r).resolve()) for r in references or []])
+        references=[str(Path(r).resolve()) for r in references or []], web_research=bool(web_research))
     (root / "project.yaml").write_text(yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, width=100), encoding="utf-8")
     return Project(root)
 
 
-async def make_plan(root: Path, *, host: bool = False, profile: str | None = None) -> Any:
+async def make_plan(root: Path, *, host: bool = False, profile: str | None = None,
+                    separate_agents: bool | None = None, manager: str | None = None) -> Any:
     """Run the planning workflow. The result is a plan run that waits for a person's approval."""
     from agent_forge import engine
 
     project = Project(root)
     n = len(project.plan_runs()) + 1
     return await engine.run_workflow("project_plan", project.plan_inputs(), runs_root=project.planning, run_id=f"plan-{n}",
-                                     host=host, profile=profile, use_memory=False)
+                                     host=host, profile=profile, use_memory=False,
+                                     separate_agents=separate_agents, manager=manager)
 
 
 # --------------------------------------------------------------------------- #
@@ -209,6 +213,8 @@ def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds:
     if kind == "brief":
         return {"workflow": "verified_brief", "inputs": {"question": task["question"], **({"audience": cfg.audience} if cfg.audience else {})},
                 "corpus_dir": cfg.sources}
+    if kind == "research":
+        return {"workflow": "research", "inputs": {"questions": task["questions"], "purpose": task["objective"]}}
     if kind == "code":
         return {"workflow": "code_change", "inputs": {"task": task["change"], "repo": cfg.repo, **({"check": cfg.check} if cfg.check else {})}}
     return {"workflow": "deliverable", "inputs": {
@@ -284,13 +290,15 @@ def _sync(project: Project) -> dict[str, Any]:
     return {"plan_run": run_id, "plan": plan, "current": current, "reset": reset, "removed": removed}
 
 
-async def run_project(root: Path, *, host: bool = False, max_jobs: int | None = None, on_event: Any = None) -> dict[str, Any]:
+async def run_project(root: Path, *, host: bool = False, max_jobs: int | None = None, on_event: Any = None,
+                      separate_agents: bool | None = None, manager: str | None = None) -> dict[str, Any]:
     """Bring the line in step with the approved plan and work through the open milestone. Returns the status."""
     project = Project(root)
     synced = _sync(project)
     if on_event and (synced["reset"] or synced["removed"]):
         on_event({"kind": "stale", "reset": synced["reset"], "removed": synced["removed"]})
-    await factory.run_line(project.line_dir, host=host, max_jobs=max_jobs, on_event=on_event)
+    await factory.run_line(project.line_dir, host=host, max_jobs=max_jobs, on_event=on_event,
+                           separate_agents=separate_agents, manager=manager)
     return status(root)
 
 

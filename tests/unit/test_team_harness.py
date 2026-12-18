@@ -492,4 +492,4 @@ async def test_in_host_mode_the_reviewer_is_the_same_model_and_the_package_says_
     assert r.status == "AWAITING_MODEL"
     info = json.loads((r.run_dir / "state.json").read_text())["reviews"]["review"]
     assert info["distinct_model"] is False and info["model"] == "host assistant"
-    assert "the same model, separate context" in (r.run_dir / "approval_package.md").read_text()
+    assert "one assistant may have seen both" in (r.run_dir / "approval_package.md").read_text()

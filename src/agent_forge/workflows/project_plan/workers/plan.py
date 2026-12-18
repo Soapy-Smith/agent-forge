@@ -40,13 +40,14 @@ class Milestone(BaseModel):
 class Task(BaseModel):
     id: str
     title: str
-    kind: Literal["brief", "code", "deliverable"]
+    kind: Literal["brief", "code", "deliverable", "research"]
     objective: str
     milestone: str
     after: list[str] = Field(default_factory=list)
     satisfies: list[str] = Field(default_factory=list)
     question: str = ""  # kind brief
     change: str = ""  # kind code
+    questions: list[str] = Field(default_factory=list)  # kind research
     criteria: list[dict[str, Any]] = Field(default_factory=list)  # kind deliverable
     audience: str = ""
 
@@ -73,6 +74,9 @@ Kinds of task:
   min_words {n}, max_words {n}, table {columns}, judged {}. At least one criterion per task must not be `judged`.
 - "brief": a question answered from the project's source documents, every statement tied to a quote. Needs `question`.
   Only if the project has sources.
+- "research": questions answered from outside sources on the web; each finding names its source and a second agent
+  opens the source again. Needs `questions` (1 to 12). Only if the project allows web research. Put it before the
+  documents that need its facts and list it in their `after`: they are shown its notes.
 - "code": a change to the project's repository, accepted when its tests pass. Needs `change`. Only if it has a repository.
 
 Rules:
@@ -92,7 +96,7 @@ async def run(ctx: WorkerContext) -> Plan:
     inputs = dict(ctx.inputs.get("inputs") or {})
     payload = {"task": "plan", "attempt": ctx.attempt, "goal": inputs.get("goal"), "requirements": inputs.get("requirements") or [],
                "constraints": inputs.get("constraints") or [], "has_repo": bool(inputs.get("has_repo")),
-               "has_sources": bool(inputs.get("has_sources")), "max_tasks": inputs.get("max_tasks"),
+               "has_sources": bool(inputs.get("has_sources")), "has_web": bool(inputs.get("has_web")), "max_tasks": inputs.get("max_tasks"),
                "previous_output": ctx.previous_output if ctx.defects else None}
     parts = [f"GOAL: {inputs.get('goal')}", render_brief((ctx.extra or {}).get("brief"))]
     if ctx.defects:

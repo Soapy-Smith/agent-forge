@@ -127,3 +127,30 @@ finding.
   rework round, never correctness: the remedy is always to restore words of the quote.
 - A rework re-runs the whole reviewed node, not only the claim in question.
 - One human decides a checkpoint. There is no second approver and no role check on who may approve.
+
+## Separate agents in host mode
+
+In plain host mode one assistant answers every role from one conversation, so the "reviewer" has
+seen what the "author" wrote. `--separate-agents` changes that:
+
+```bash
+agent-forge run deliverable --host --separate-agents --manager lead ...
+agent-forge handoff <run>                      # writes one work order per pending request
+# give each work order file, and nothing else, to a fresh agent; it writes the reply file
+agent-forge answer <run> <request> <reply file> --by writer-1
+```
+
+* **The manager hands work out and answers for no role.** An answer `--by` the manager's name is refused.
+* **One named agent serves one node per run.** `writer-1` may repair its own draft; it may not answer
+  the review. A second answer under a name already used for another node is refused and traced
+  (`host.answer_refused`).
+* **The work order is written by the runtime, not by the manager.** It holds the request's own
+  messages and reply schema; its hash and the answer's hash are in the trace (`host.handoff`, `host.answer`).
+* The approval package states who answered each role ("separate agents as declared: reviewer ...; author ...").
+
+What this does not prove: the names are declared by whoever submits the answers. The runtime sees a
+name, not a context. If the manager gives two names to one agent, or edits a reply before submitting
+it, the trace will not show it. Separate agents are the same underlying model unless the manager
+starts them on different models; they do not share each other's reasoning, they may share blind spots.
+
+The same options exist on `factory run`, `project plan` and `project run`.

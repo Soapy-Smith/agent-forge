@@ -412,3 +412,35 @@ def test_commands(tmp_path):
     view = json.loads(cli.invoke(app, ["project", "status", root, "--json"]).output)
     assert tasks(view) == {"T1": "stale", "T2": "done", "T3": "stale"}
     assert asyncio.run(P.run_project(Path(root)))["phase"] == "signoff"
+
+
+def test_a_research_task_needs_web_research_and_questions_and_feeds_later_documents(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("plan_rules_research", resolve_workflow_dir("project_plan") / "evals" / "rules.py")
+    rules = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rules)
+    crit = [{"id": "A", "text": "has a summary", "check": {"type": "sections", "headings": ["Summary"]}}]
+    plan = {"summary": "s", "milestones": [{"id": "M1", "title": "m", "exit": "done"}], "risks": [], "out_of_scope": [],
+            "tasks": [{"id": "T1", "title": "Facts", "kind": "research", "objective": "Establish the market facts", "milestone": "M1",
+                       "satisfies": ["R1"], "questions": ["How many adults over 65 use chatbots?"]},
+                      {"id": "T2", "title": "Doc", "kind": "deliverable", "objective": "Write it up", "milestone": "M1",
+                       "satisfies": ["R1"], "after": ["T1"], "criteria": crit}]}
+    inputs = {"goal": "g", "requirements": [{"id": "R1", "text": "a market summary exists"}], "max_tasks": 12}
+    assert "KIND_UNAVAILABLE" in {d[0] for d in rules.problems(plan, inputs)}
+    assert rules.problems(plan, {**inputs, "has_web": True}) == []
+    plan["tasks"][0]["questions"] = ["chatbots?"]
+    assert "TASK_NOT_CHECKABLE" in {d[0] for d in rules.problems(plan, {**inputs, "has_web": True})}
+    plan["tasks"][0]["questions"] = ["How many adults over 65 use chatbots?"]
+    h1 = rules.task_hash(plan["tasks"][0], {"R1": "x"})
+    plan["tasks"][0]["questions"].append("What does the monthly plan cost?")
+    assert rules.task_hash(plan["tasks"][0], {"R1": "x"}) != h1  # other questions, other work
+
+    project = P.init_project(tmp_path / "p", name="p", goal="g", requirements=["a market summary exists"], web_research=True)
+    cfg = project.config()
+    assert project.plan_inputs()["has_web"] is True
+    kinds = {"T1": "research", "T2": "deliverable"}
+    job = P._job_spec(plan["tasks"][0], cfg, project, kinds)
+    assert job["workflow"] == "research" and job["inputs"]["questions"] == plan["tasks"][0]["questions"]
+    doc = P._job_spec(plan["tasks"][1], cfg, project, kinds)
+    assert doc["inputs"]["context"][0].endswith("runs/T1/workspace/notes.md")

@@ -360,7 +360,8 @@ def _stop_reason(state: dict[str, Any], rules: StopRules, order: list[str]) -> s
     return None
 
 
-async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = False, on_event: Any = None) -> dict[str, Any]:
+async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = False, on_event: Any = None,
+                   separate_agents: bool | None = None, manager: str | None = None) -> dict[str, Any]:
     """Work through the queue until it is empty, the line stops itself, or ``max_jobs`` were started.
 
     Returns the board. Safe to call again: finished jobs are not run twice, interrupted ones resume,
@@ -441,7 +442,8 @@ async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = Fals
                 else:
                     result = await engine.run_workflow(
                         job.workflow or config.workflow, {**config.inputs, **job.inputs}, runs_root=line.runs, run_id=jid,
-                        corpus_dir=Path(job.corpus_dir) if job.corpus_dir else None, profile=config.profile, host=host)
+                        corpus_dir=Path(job.corpus_dir) if job.corpus_dir else None, profile=config.profile, host=host,
+                        separate_agents=separate_agents, manager=manager)
                 run = read_state(line.runs / jid)
                 _apply_run(rec, result.status, run)
             except Exception as exc:  # noqa: BLE001 - a job that cannot even start is a failed job, not a crashed line

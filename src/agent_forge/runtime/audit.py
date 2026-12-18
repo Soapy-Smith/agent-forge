@@ -584,6 +584,12 @@ def build_approval_package(
     node_records = state.get("nodes") or {}
     briefs = {n.id: n.brief.model_dump(mode="json") for n in spec_nodes.values() if n.brief}
     reviews_info = dict(state.get("reviews") or {})
+    run_config = state.get("config") or {}
+    separate_agents = bool(run_config.get("separate_agents"))
+    host_answerers: dict[str, list[str]] | None = None
+    if run_config.get("host"):
+        from agent_forge.runtime import host as host_mode  # local import: host imports nothing from audit
+        host_answerers = host_mode.answerers(store)
     review_rows: list[list[Any]] = []
     team_reviews: dict[str, Any] = {}
     for rid, info in reviews_info.items():
@@ -593,6 +599,11 @@ def build_approval_package(
                              "state": rec.get("review_state") or "", "history": history}
         independence = {True: "a different model", False: "the same model, separate context",
                         None: "not known"}[info.get("distinct_model")]
+        if host_answerers is not None:
+            mine = ", ".join(n or "(unnamed)" for n in host_answerers.get(rid) or []) or "-"
+            theirs = ", ".join(sorted({n or "(unnamed)" for tgt in info.get("authors") or {} for n in host_answerers.get(tgt) or []})) or "-"
+            independence = (f"separate agents as declared: reviewer {mine}; author {theirs}" if separate_agents
+                            else f"host mode, answered by {mine}; author answered by {theirs} (one assistant may have seen both)")
         for n_pass, h in enumerate(history, 1):
             blocking = [f for fs in (h.get("blocking") or {}).values() for f in fs]
             review_rows.append([rid, f"{info.get('role')} ({info.get('model') or '?'})", independence, n_pass,

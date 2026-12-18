@@ -1,0 +1,82 @@
+# Evaluation suite for research:  agent-forge eval research
+# Two questions on the offline stand-in, and scripted faults of the researcher and of the checker around them.
+name: research core
+workflow: research
+cases:
+- id: honest
+  inputs: &id001
+    questions: &id002
+    - What share of adults aged 65 and over have used a chatbot?
+    - What does the monthly plan cost?
+    purpose: A market summary
+  should_accept: true
+- id: long_excerpt_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:long_excerpt_once
+- id: records_a_gap
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:records_a_gap
+- id: checker_refuses_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:checker_refuses_once
+- id: long_excerpt_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:long_excerpt_always
+- id: figure_from_nowhere_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:figure_from_nowhere_always
+- id: private_address_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:private_address_always
+- id: no_publisher_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:no_publisher_always
+- id: future_read_date_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:future_read_date_always
+- id: skips_a_question_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:skips_a_question_always
+- id: one_site_only_always
+  inputs:
+    questions: *id002
+    purpose: A market summary
+    min_sources: 2
+  should_accept: false
+  responder_factory: responders.py:one_site_only_always
+- id: checker_refuses_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:checker_refuses_always
+- id: researcher_ignores_checker
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:researcher_ignores_checker
+- id: checker_repeats_the_statement_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:checker_repeats_the_statement_always
+- id: checker_skips_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:checker_skips_always
+- id: checker_could_not_open_always
+  description: No source could be opened again, so every finding is dropped and recorded as a gap. The run is accepted with no findings, which is the honest result.
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:checker_could_not_open_always
+- id: no_questions
+  description: A run without usable questions must not be accepted.
+  inputs:
+    questions:
+    - '?'
+  should_accept: false
