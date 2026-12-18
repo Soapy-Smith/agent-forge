@@ -120,6 +120,47 @@ pack's eval suite must still catch its known bad cases (the canary). The line st
 too many failures or at its cost cap and waits for a person. It never approves, never retries on its
 own, and lists everything that needs a human in an inbox. See [docs/FACTORY.md](docs/FACTORY.md).
 
+## Project layer
+
+`agent-forge project` manages a whole project. A goal and its requirements become a plan that a gate
+checks (every requirement served, every task traced and checkable) and a person approves. The plan
+runs milestone by milestone as gated tasks: cited briefs, tested code changes, and documents checked
+against acceptance criteria. Status is computed from run records, so "done" only ever means the
+gates passed and the required people signed. When a requirement changes, exactly the affected work
+is run again and the sign-offs that covered it are withdrawn. See [docs/PROJECT.md](docs/PROJECT.md).
+
+### A team of separate agents, and research
+
+In host mode, `--separate-agents` makes each role's answer come from a different named agent: the
+manager hands out work orders written by the runtime and answers for no role
+([docs/TEAM.md](docs/TEAM.md)). The `research` pack is the team's R&D worker: findings from outside
+sources, each with its page, dates and a short quote, opened again by a second agent before they are
+passed on ([docs/RESEARCH.md](docs/RESEARCH.md)).
+
+A document can be put before a **round table** of up to three critics with different lenses: their
+objections must quote the text, they can send it back a capped number of times, and what is left
+goes to the owner. The `ideas` pack lets R&D **propose new ideas** for a project; a challenger
+argues against each, and only the owner adopts one (`agent-forge project adopt`). What a good idea
+is gets decided first: a separate step sets weights for impact, evidence, feasibility, novelty and
+testability from the project's goal before any idea exists (or the owner gives them), the challenger
+scores each idea against a written rubric, and code computes the weighted score and applies a bar.
+
+### Bundled packs
+
+| Pack | What it produces | Decided by |
+| --- | --- | --- |
+| `verified_brief` | A brief in which every statement is tied to a verbatim quote of your documents | Code (quotes, figures), a clean-context reviewer |
+| `deliverable` | A document written against acceptance criteria, optionally read by a round table of critics | Code (form criteria), a reviewer (judged criteria), capped rounds |
+| `code_change` | A patch that passes the repository's tests in a sandbox | The tests, a reviewer, and your approval |
+| `research` | Findings from outside sources with page, dates and a short quote | Code (form), a second agent that re-opens every source |
+| `ideas` | Ranked R&D proposals, each with the strongest objection to it | Code (complete, traced, testable, not already planned; weighted score), a challenger, then the owner |
+| `project_plan` | A plan: milestones and tasks traced to requirements | The plan gate, then your approval |
+| `hello_gate` | A one-node smoke test | A single gate |
+
+Each pack ships an evaluation suite of scripted faults (`agent-forge eval <pack>`): good work must be
+accepted and each kind of bad work stopped. The gates of every pack prove form and grounding. None
+proves that content is true or that an idea is good; each pack's README says what it cannot check.
+
 ### Use your own documents
 
 ```bash
@@ -286,10 +327,12 @@ Both independent reviews, with every finding and its resolution, are in `docs/re
 
 ## CLI
 
-`run`, `resume`, `list`, `workflows`, `inspect`, `approve`, `verify-trace`, `validate`,
-`models`, `gates`, `init`, `ingest`, `eval`, `pending`, `answer`, `version`. Every command has `--help`. Useful `run` options:
-`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--source FILE`, `--host`, `--force NODE`,
-`--approve-tool NAME`, `--tool-budget N`, `--json`. `resume` adds `--no-retry-blocked`,
+`run`, `resume`, `list`, `workflows`, `inspect`, `approve`, `checkpoint`, `verify-trace`, `validate`,
+`models`, `gates`, `init`, `ingest`, `eval`, `replay`, `learn`, `memory`, `version`; for host mode
+`pending`, `handoff`, `answer`; `factory init|add|run|status|inbox|restart|retry`; and
+`project init|plan|run|status|signoff|change|proposals|adopt|decline`. Every command has `--help`. Useful `run` options:
+`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--source FILE`, `--host`,
+`--separate-agents`, `--manager NAME`, `--force NODE`, `--approve-tool NAME`, `--tool-budget N`, `--json`. `resume` adds `--no-retry-blocked`,
 `--accept-pack-change` and `--max-resumes N`. `AGENT_FORGE_RUNS` sets the runs directory.
 `verify-trace` checks the hash chain and the anchor in `state.json`.
 
@@ -373,5 +416,13 @@ failure, tampering with evals, cost and tool budgets, crash-resume idempotency, 
 invalidation and the approval flow. The MCP round trip (a real stdio session) is in
 `tests/unit/test_mcp_server.py`; `tests/unit/test_review_fixes.py` holds one regression test
 per finding of the independent reviews in `docs/reviews/`.
+
+Every bundled pack also has its own unit tests and an evaluation suite of scripted faults, run by
+the test suite (`tests/unit/test_project.py::test_bundled_suites` and the per-pack test files).
+
+**Review status.** The independent reviews in `docs/reviews/` cover the runtime up to the
+evidence and evaluation work. The team harness, code changes, learning loop, factory, project
+layer, separate agents, research, round table and ideas were tested by their author (unit tests,
+fault suites, live host-mode runs) and have not had an independent review.
 
 Design reference: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

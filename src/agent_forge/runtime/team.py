@@ -125,12 +125,20 @@ def reopen_for_rework(store: RunStore, node_id: str, findings: list[dict[str, An
     """
     state = store.load_state()
     rec = state.setdefault("nodes", {}).setdefault(node_id, {})
-    rec.update(
-        status="RUNNING", loop_state="RUNNING", reason="",
-        round_start=len(rec.get("attempts") or []), rounds=int(rec.get("rounds") or 1) + 1,
-        rework={"by": reviewer, "round": round_no, "at": now_iso(), "findings": findings,
-                "defects": [d.model_dump(mode="json") for d in findings_to_defects(findings, reviewer)]},
-    )
+    defects = [d.model_dump(mode="json") for d in findings_to_defects(findings, reviewer)]
+    prior = rec.get("rework") or {}
+    attempts = len(rec.get("attempts") or [])
+    if rec.get("status") == "RUNNING" and prior and rec.get("round_start") == attempts:
+        # A second reviewer sends the same accepted output back in the same pass: one rework, both sets
+        # of findings. Without this the later reviewer's findings would replace the earlier one's.
+        rec["rework"] = {**prior, "by": f"{prior.get('by')}, {reviewer}", "findings": [*(prior.get("findings") or []), *findings],
+                         "defects": [*(prior.get("defects") or []), *defects]}
+    else:
+        rec.update(
+            status="RUNNING", loop_state="RUNNING", reason="",
+            round_start=attempts, rounds=int(rec.get("rounds") or 1) + 1,
+            rework={"by": reviewer, "round": round_no, "at": now_iso(), "findings": findings, "defects": defects},
+        )
     store.save_state(state)
 
 

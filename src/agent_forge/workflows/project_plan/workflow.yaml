@@ -1,0 +1,18 @@
+name: project_plan
+final_node: plan
+nodes:
+  - id: plan
+    worker: workers/plan.py:run
+    kind: bounded
+    role: orchestrator
+    output_schema: workers/plan.py:Plan
+    artifacts: {plan: plan.json, plan_text: plan.md}
+    brief:
+      objective: Break the goal into the smallest set of checkable tasks that satisfies every requirement.
+      deliverable: Milestones with exit conditions, tasks with their kind and how done is decided, risks, and what is out of scope.
+      done_when:
+        - Every requirement is served by a task and every task serves a requirement.
+        - Every task states how its completion is checked.
+      out_of_scope:
+        - Doing any of the tasks.
+        - Work that serves no stated requirement.

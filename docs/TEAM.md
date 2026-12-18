@@ -127,3 +127,60 @@ finding.
   rework round, never correctness: the remedy is always to restore words of the quote.
 - A rework re-runs the whole reviewed node, not only the claim in question.
 - One human decides a checkpoint. There is no second approver and no role check on who may approve.
+
+## Separate agents in host mode
+
+In plain host mode one assistant answers every role from one conversation, so the "reviewer" has
+seen what the "author" wrote. `--separate-agents` changes that:
+
+```bash
+agent-forge run deliverable --host --separate-agents --manager lead ...
+agent-forge handoff <run>                      # writes one work order per pending request
+# give each work order file, and nothing else, to a fresh agent; it writes the reply file
+agent-forge answer <run> <request> <reply file> --by writer-1
+```
+
+* **The manager hands work out and answers for no role.** An answer `--by` the manager's name is refused.
+* **One named agent serves one node per run.** `writer-1` may repair its own draft; it may not answer
+  the review. A second answer under a name already used for another node is refused and traced
+  (`host.answer_refused`).
+* **The work order is written by the runtime, not by the manager.** It holds the request's own
+  messages and reply schema; its hash and the answer's hash are in the trace (`host.handoff`, `host.answer`).
+* The approval package states who answered each role ("separate agents as declared: reviewer ...; author ...").
+
+What this does not prove: the names are declared by whoever submits the answers. The runtime sees a
+name, not a context. If the manager gives two names to one agent, or edits a reply before submitting
+it, the trace will not show it. Separate agents are the same underlying model unless the manager
+starts them on different models; they do not share each other's reasoning, they may share blind spots.
+
+The same options exist on `factory run`, `project plan` and `project run`.
+
+## The round table
+
+A document task can be read by up to three critics before it is accepted, each through its own lens:
+
+```bash
+agent-forge run deliverable --host --separate-agents --manager lead \
+    -i brief="..." -i 'criteria=[...]' \
+    -i 'panel=[{"seat":"reader","lens":"can a newcomer follow it"},{"seat":"skeptic","lens":"claims that are not backed up"}]' \
+    -i panel_rounds=2
+```
+
+* The seats look at the accepted draft in parallel. Each returns objections; every objection must
+  **quote the passage** it is about (`OBJECTION_NOT_GROUNDED` otherwise), and a seat may mark at most
+  three as must-fix per look (`TOO_MANY_MUST_FIX`).
+* While rounds remain, a must-fix sends the draft back once, with the objections of all seats
+  together. The reworked draft goes through the deterministic checks again, and a passage that was
+  objected to has to have changed (`REVIEW_FINDING_UNRESOLVED`): that is decided by code, not by
+  whether the critics are now content.
+* From the second look on, each seat is shown what every seat said before. That is the dialogue.
+* After `panel_rounds` (1 to 3, default 2) nothing is sent back any more. Objections still standing
+  are listed in `acceptance.md` under "Objections left for the owner". They do not block.
+* `acceptance.md` shows, per seat and look, how many objections were raised and whether the draft
+  was sent back, so a reader can see whether the rounds converged.
+
+Why it is bounded: critics that agree with each other have proved nothing, a critic that never
+agrees would stop all work, and each extra round can make a document worse as well as better. The
+table improves the text against stated concerns; it does not make it true.
+
+In a project plan a deliverable task may carry `panel` and `panel_rounds`.

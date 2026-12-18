@@ -153,8 +153,10 @@ def run_check(repo: Path, argv: list[str], edits: list[dict[str, Any]] | None = 
 
 
 def tail(text: str, lines: int = 60, chars: int = 3500) -> str:
+    """The end of a check's output, with run times blanked: "5 passed in 0.03s" differs from run to run, and a prompt
+    that carries it makes two identical runs look different (a replay then reports a changed prompt)."""
     out = "\n".join(text.splitlines()[-lines:])
-    return out[-chars:]
+    return re.sub(r"\bin \d+(?:\.\d+)?\s?(?:s|ms|seconds?)\b(?: \(\d+:\d+:\d+\))?", "in <time>", out)[-chars:]
 
 
 # ---- what the model is shown --------------------------------------------------------------------- #

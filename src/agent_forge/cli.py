@@ -38,6 +38,7 @@ from agent_forge.runtime import factory as factory_mod
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime import memory as memory_mod
+from agent_forge.runtime import project as project_mod
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -490,10 +491,14 @@ def run(
         False, "--host",
         help="Host mode: no API. Each model call pauses the run with a request file that the assistant "
              "driving agent-forge answers (`agent-forge answer`). Gates and budgets are unchanged."),
+    separate_agents: bool = typer.Option(False, "--separate-agents", help="Host mode with a team: each node must be answered by a different named agent (see `agent-forge handoff`)."),
+    manager: str = typer.Option("", "--manager", help="With --separate-agents: the name of the agent that hands work out; it may not answer for a role."),
     as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON (no progress output)."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
 ) -> None:
     """Run a workflow pack end to end."""
+    if separate_agents and not host:
+        raise CliError("--separate-agents needs --host")
     workflow_dir = engine.resolve_workflow_dir(workflow)
     if corpus_dir is not None and not corpus_dir.is_dir():
         raise CliError(f"--corpus-dir {corpus_dir} is not a directory")
@@ -527,6 +532,7 @@ def run(
             workflow_dir, inputs, runs_root=root, run_id=run_id, models_path=models, policy_path=policy,
             profile=profile, approved_tools=list(approve_tool or []), corpus_dir=corpus_dir,
             force=set(force) if force else None, tool_budget=tool_budget, host=host or None,
+            separate_agents=separate_agents or None, manager=manager or None,
             use_memory=not no_memory,
         ),
         root / run_id / "trace.jsonl", progress=not (as_json or quiet),
@@ -851,6 +857,39 @@ def pending(
         if req.get("validation_error"):
             out.print(f"  [red]last answer rejected by the schema:[/] {escape(str(req['validation_error'])[:400])}")
     out.print(f"[dim]next:[/] agent-forge answer {run_id} <request_id> <answer.json>", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def handoff(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="A run waiting on the host model."),
+    request_id: str = typer.Argument(None, metavar="[REQUEST_ID]", help="One request; omit for every pending request."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Host mode with a team: write each pending request as a self-contained work order for a separate agent.
+
+    Give the work order file, and nothing else, to a fresh agent. It writes its reply to the file the
+    work order names; submit that with `agent-forge answer ... --by <agent name>`."""
+    store = _open_run(run_id, runs_root)
+    ids = [request_id] if request_id else [r["request_id"] for r in host_mode.pending_requests(store)]
+    rows = []
+    for rid in ids:
+        try:
+            path = host_mode.write_handoff(store, rid)
+        except ValueError as exc:
+            raise CliError(str(exc)) from None
+        rows.append({"request_id": rid, "node": host_mode.node_of(rid), "work_order": str(path),
+                     "reply_file": str(path.with_name(f"{rid}.answer.json"))})
+    if as_json:
+        _json_out({"run_id": run_id, "handoffs": rows})
+        return
+    if not rows:
+        out.print(f"run {run_id} is not waiting on the host model")
+    for r in rows:
+        out.print(f"[bold]{r['request_id']}[/]  node {r['node']}")
+        out.print(f"  work order: {r['work_order']}", soft_wrap=True)
+        out.print(f"  reply file: {r['reply_file']}", soft_wrap=True)
 
 
 @app.command()
@@ -1431,6 +1470,8 @@ def factory_run(
     path: Path = typer.Argument(..., help="The line directory."),
     max_jobs: int = typer.Option(None, "--max-jobs", help="Start at most this many jobs, then return."),
     host: bool = typer.Option(False, "--host", help="Host mode: jobs pause for the assistant's answers instead of calling an API."),
+    separate_agents: bool = typer.Option(False, "--separate-agents", help="Host mode with a team: each node must be answered by a different named agent (see `agent-forge handoff`)."),
+    manager: str = typer.Option("", "--manager", help="With --separate-agents: the name of the agent that hands work out; it may not answer for a role."),
     as_json: bool = typer.Option(False, "--json", help="Print the board as JSON."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress lines."),
 ) -> None:
@@ -1450,7 +1491,8 @@ def factory_run(
             err.print(f"  [red]line stopped[/]: {escape(event['reason'])}")
 
     try:
-        board = asyncio.run(factory_mod.run_line(_line(path).root, max_jobs=max_jobs, host=host, on_event=show))
+        board = asyncio.run(factory_mod.run_line(_line(path).root, max_jobs=max_jobs, host=host, on_event=show,
+                                                 separate_agents=separate_agents or None, manager=manager or None))
     except factory_mod.FactoryError as exc:
         raise CliError(str(exc)) from exc
     if as_json:
@@ -1521,6 +1563,208 @@ def factory_retry(
     except factory_mod.FactoryError as exc:
         raise CliError(str(exc)) from exc
     out.print(f"{job_id} is queued again; its earlier run was kept under runs/_{job_id}.try<n>", soft_wrap=True)
+
+
+project_app = typer.Typer(help="Manage a project: an approved plan, carried out as gated tasks, with computed status.",
+                          no_args_is_help=True)
+app.add_typer(project_app, name="project")
+
+MILESTONE_STYLE = {"signed_off": "green", "awaiting_signoff": "yellow", "in_progress": "cyan", "not_started": "dim"}
+
+
+def _project_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (project_mod.ProjectError, factory_mod.FactoryError) as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _print_project(view: dict[str, Any]) -> None:
+    out.print(f"[bold]{escape(view['project'])}[/]  {escape(view['goal'])}", soft_wrap=True)
+    out.print(f"plan: {view['plan_run'] or 'none approved'}   phase: [bold]{view['phase']}[/]   cost ${view['cost_usd']:.4f}")
+    if view["stop"]:
+        out.print(f"[red]LINE STOPPED[/]: {escape(view['stop']['reason'])}")
+    table = Table(box=None, pad_edge=False)
+    for col in ("requirement", "served by", "state", "text"):
+        table.add_column(col, overflow="fold")
+    for r in view["requirements"]:
+        table.add_row(r["id"], ", ".join(r["tasks"]) or "-", r["state"], escape(r["text"][:110]))
+    out.print(table)
+    for m in view["milestones"]:
+        out.print(f"[{MILESTONE_STYLE.get(m['state'], 'white')}]{m['id']} {escape(m['title'])}: {m['state'].replace('_', ' ')}[/]")
+        for t in m["tasks"]:
+            out.print(f"  {t['id']:<5} {t['kind']:<12} {t['state']:<22} {escape(t['title'][:70])}", soft_wrap=True)
+    for c in view["changes"][-3:]:
+        out.print(f"changed: {c['requirement']} by {escape(c['by'])} at {c['at'][:16]}", soft_wrap=True)
+    waiting = [p for p in view.get("proposals") or [] if not p["decision"]]
+    if waiting:
+        out.print(f"{len(waiting)} R&D proposal(s) wait for the owner: agent-forge project proposals {view['root']}", soft_wrap=True, markup=False)
+    out.print(f"next: {view['next']}", soft_wrap=True, markup=False)
+
+
+@project_app.command("init")
+@_guard
+def project_init(
+    path: Path = typer.Argument(..., help="Directory of the new project."),
+    goal: str = typer.Option(..., "--goal", help="What the project must achieve."),
+    requirement: list[str] = typer.Option(..., "--requirement", "-r", help="Something that must be true at the end (repeatable)."),
+    constraint: list[str] = typer.Option(None, "--constraint", help="A limit the plan must respect (repeatable)."),
+    repo: Path = typer.Option(None, "--repo", help="A code repository: allows tested code changes as tasks."),
+    sources: Path = typer.Option(None, "--sources", help="A folder of source documents as text (see `agent-forge ingest`): allows cited briefs as tasks."),
+    audience: str = typer.Option("", "--audience", help="Who the project's documents are written for."),
+    reference: list[Path] = typer.Option(None, "--reference", help="A file of facts or research every document task is shown (repeatable). Not checked by the gates."),
+    web_research: bool = typer.Option(False, "--web-research", help="The agents that answer can open web pages: allows research tasks (sourced findings, re-checked by a second agent)."),
+    name: str = typer.Option(None, "--name"),
+) -> None:
+    """Create a project: its goal and the requirements everything will be traced to."""
+    project = _project_call(project_mod.init_project, path, name=name, goal=goal, requirements=list(requirement),
+                            constraints=list(constraint or []), repo=str(repo) if repo else None,
+                            sources=str(sources) if sources else None, audience=audience,
+                            references=[str(r) for r in reference or []], web_research=web_research)
+    out.print(f"created project {project.root}\nnext: agent-forge project plan {project.root}", soft_wrap=True)
+
+
+@project_app.command("plan")
+@_guard
+def project_plan(
+    path: Path = typer.Argument(...),
+    host: bool = typer.Option(False, "--host", help="Host mode: the assistant writes the plan instead of an API model."),
+    separate_agents: bool = typer.Option(False, "--separate-agents", help="Host mode with a team: each node must be answered by a different named agent (see `agent-forge handoff`)."),
+    manager: str = typer.Option("", "--manager", help="With --separate-agents: the name of the agent that hands work out; it may not answer for a role."),
+    profile: str = typer.Option(None, "--profile", help="Model profile."),
+) -> None:
+    """Ask for a plan. It is checked by the plan gate and then waits for your approval; nothing runs before that."""
+    project = _project_call(project_mod.Project, path)
+    result = _project_call(lambda: asyncio.run(project_mod.make_plan(project.root, host=host, profile=profile,
+                                                                    separate_agents=separate_agents or None, manager=manager or None)))
+    out.print(f"plan run {result.run_id}: {_status_text(result.status)}" + (f"  {escape(result.reason[:200])}" if result.status not in ("AWAITING_APPROVAL", "AWAITING_MODEL") else ""))
+    out.print(f"next: {project_mod.status(project.root)['next']}", soft_wrap=True, markup=False)
+    _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+@project_app.command("run")
+@_guard
+def project_run(
+    path: Path = typer.Argument(...),
+    host: bool = typer.Option(False, "--host", help="Host mode: tasks pause for the assistant's answers."),
+    separate_agents: bool = typer.Option(False, "--separate-agents", help="Host mode with a team: each node must be answered by a different named agent (see `agent-forge handoff`)."),
+    manager: str = typer.Option("", "--manager", help="With --separate-agents: the name of the agent that hands work out; it may not answer for a role."),
+    max_jobs: int = typer.Option(None, "--max-jobs", help="Start at most this many tasks, then return."),
+    as_json: bool = typer.Option(False, "--json"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """Carry out the open milestone of the approved plan. Stops at approvals, at the milestone's end, and when the line stops itself.
+
+    Exit code 0 when nothing failed, 2 when a task failed, 8 when the line stopped itself."""
+    def show(event: dict[str, Any]) -> None:
+        if quiet or as_json:
+            return
+        if event["kind"] == "job":
+            err.print(f"  {event['job']}: {event['state']}" + (f" ({event.get('status')})" if event.get("status") else ""))
+        elif event["kind"] == "stale":
+            err.print(f"  out of date and queued again: {', '.join(event['reset']) or '-'}" + (f"; removed: {', '.join(event['removed'])}" if event["removed"] else ""))
+        elif event["kind"] == "stopped":
+            err.print(f"  [red]line stopped[/]: {escape(event['reason'])}")
+
+    view = _project_call(lambda: asyncio.run(project_mod.run_project(path, host=host, max_jobs=max_jobs, on_event=show,
+                                                                      separate_agents=separate_agents or None, manager=manager or None)))
+    _json_out(view) if as_json else _print_project(view)
+    if view["stop"]:
+        _exit(EXIT_LINE_STOPPED)
+    if any(t["state"] == "failed" for m in view["milestones"] for t in m["tasks"]):
+        _exit(EXIT_BLOCKED)
+
+
+@project_app.command("status")
+@_guard
+def project_status(
+    path: Path = typer.Argument(...),
+    out_file: Path = typer.Option(None, "--out", help="Also write the status report as markdown to this file."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Requirements, milestones and tasks with their states, all computed from run records. Read-only."""
+    view = _project_call(project_mod.status, path)
+    if out_file:
+        out_file.write_text(project_mod.render_status(view), encoding="utf-8")
+    _json_out(view) if as_json else _print_project(view)
+
+
+@project_app.command("signoff")
+@_guard
+def project_signoff(
+    path: Path = typer.Argument(...),
+    milestone: str = typer.Argument(..., metavar="MILESTONE"),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who accepts the milestone."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Accept a milestone so that the next one may start. A human decision; only possible when all its tasks are done."""
+    entry = _project_call(project_mod.sign_off, path, milestone, reviewer, note)
+    out.print(f"{milestone} signed off by {escape(entry['reviewer'])}, covering {', '.join(entry['covers'])}")
+    out.print(f"next: {project_mod.status(path)['next']}", soft_wrap=True, markup=False)
+
+
+@project_app.command("change")
+@_guard
+def project_change(
+    path: Path = typer.Argument(...),
+    requirement_id: str = typer.Argument(..., metavar="REQUIREMENT_ID"),
+    text: str = typer.Option(..., "--text", help="The new text of the requirement."),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided the change."),
+) -> None:
+    """Change a requirement. The tasks that serve it, and what depends on them, are run again on the next `project run`."""
+    change = _project_call(project_mod.change_requirement, path, requirement_id, text, reviewer)
+    out.print(f"{requirement_id} changed by {escape(change['by'])}. Tasks serving it: {', '.join(change['affected_tasks']) or 'none in the approved plan'}")
+    out.print("their finished work is out of date; sign-offs that covered it will be withdrawn on the next run", soft_wrap=True)
+
+
+@project_app.command("proposals")
+@_guard
+def project_proposals(
+    path: Path = typer.Argument(...),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """The ideas the team's R&D member proposed, each with the challenger's strongest objection and the owner's decision."""
+    rows = _project_call(project_mod.proposals, path)
+    if as_json:
+        _json_out({"proposals": rows})
+        return
+    if not rows:
+        out.print("no proposals yet (they come from accepted tasks of kind `ideas`)")
+    for p in rows:
+        d = p["decision"]
+        state = f"{d['decision']} by {d['by']}" + (f" as {d['requirement']}" if d.get("requirement") else "") if d else "waiting for the owner"
+        out.print(f"[bold]{p['key']}[/]  {escape(str(p.get('title')))}  [{p.get('cost')}; challenger: {p.get('challenger_verdict')}]  {escape(state)}", soft_wrap=True)
+        out.print(f"  {escape(str(p.get('idea')))}", soft_wrap=True)
+        out.print(f"  against: {escape(str(p.get('strongest_objection')))}", soft_wrap=True)
+    if any(not p["decision"] for p in rows):
+        out.print(f"decide: agent-forge project adopt|decline {path} <proposal> --reviewer <name>", soft_wrap=True, markup=False)
+
+
+@project_app.command("adopt")
+@_guard
+def project_adopt(
+    path: Path = typer.Argument(...),
+    proposal: str = typer.Argument(..., metavar="PROPOSAL", help="e.g. T6/I2 (see `project proposals`)."),
+    reviewer: str = typer.Option(..., "--reviewer", help="The owner who adopts it."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Adopt an R&D proposal: it becomes a new requirement. The plan must then be extended and approved again."""
+    got = _project_call(project_mod.decide_proposal, path, proposal, "adopted", reviewer, note)
+    out.print(f"{proposal} adopted by {escape(got['by'])} as requirement {got['requirement']}")
+    out.print(f"next: agent-forge project plan {path}    (the approved plan does not cover {got['requirement']} yet)", soft_wrap=True, markup=False)
+
+
+@project_app.command("decline")
+@_guard
+def project_decline(
+    path: Path = typer.Argument(...),
+    proposal: str = typer.Argument(..., metavar="PROPOSAL"),
+    reviewer: str = typer.Option(..., "--reviewer", help="The owner who declines it."),
+    note: str = typer.Option("", "--note", help="Why (kept on record)."),
+) -> None:
+    """Decline an R&D proposal. It stays on record with the reason."""
+    got = _project_call(project_mod.decide_proposal, path, proposal, "declined", reviewer, note)
+    out.print(f"{proposal} declined by {escape(got['by'])}")
 
 
 @app.command("verify-trace")

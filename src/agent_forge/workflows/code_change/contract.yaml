@@ -2,7 +2,7 @@
 # The model only proposes file contents. It never chooses a command, never runs anything, and the
 # repository it works on is never modified: the result is change.patch plus a report for a human.
 name: code_change
-version: 0.1.0
+version: 0.1.1
 description: >
   Make a small change to a repository so that a stated task is done and the repository's own check
   (its tests) passes. The change is applied to a throwaway, sandboxed copy and tested there; existing

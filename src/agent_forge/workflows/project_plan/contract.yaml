@@ -1,0 +1,52 @@
+# project_plan - a project plan that is only accepted when every task in it is checkable.
+name: project_plan
+version: 0.3.0
+description: >
+  Turn a goal and its requirements into milestones and tasks that other gated workflows carry out.
+  The gate accepts a plan only if every requirement is served by a task, every task serves a
+  requirement, every task says how "done" will be decided (and for a document, not by judgement
+  alone), dependencies are valid, and no task needs something the project does not have. The gate
+  proves the plan is complete and checkable in that sense. It does not prove it is a good plan:
+  that is why a person must approve it before anything runs.
+
+inputs:
+  goal:         {type: string, required: true, description: What the project must achieve.}
+  requirements: {type: array,  required: true, description: "[{id, text}]: what must be true at the end."}
+  constraints:  {type: array,  required: false, default: [], description: Limits the plan must respect.}
+  has_repo:     {type: boolean, required: false, default: false, description: The project has a code repository (code tasks allowed).}
+  has_sources:  {type: boolean, required: false, default: false, description: The project has source documents (brief tasks allowed).}
+  has_web:      {type: boolean, required: false, default: false, description: The agents that answer can open web pages (research tasks allowed).}
+  max_tasks:    {type: integer, required: false, default: 12, description: Upper limit on tasks.}
+
+required_outputs:
+  - {name: plan,      path: plan.json, description: The plan as data; the project layer executes exactly this.}
+  - {name: plan_text, path: plan.md,   description: The plan for a person to read and approve.}
+
+allowed_tools: [write_file, read_file]
+forbidden_actions: ["tool:fetch_url", "network:*"]
+
+max_attempts: 3
+tool_budget: 12
+cost_cap_usd: 1.00
+timeout_s: 600
+
+immutable_paths: [contract.yaml, workflow.yaml, "evals/**", "workers/**", mock.py]
+
+gates:
+  PreToolUse:
+    - {name: no_secrets_in_writes, type: builtin, target: no_secrets, matcher: "^write_file$"}
+  PreStop:
+    - {name: verify_plan, type: python, target: "evals/verify.py:gate", matcher: "^plan$"}
+    - {name: outputs_exist, type: builtin, target: required_outputs_exist, config: {use_contract_outputs: true}}
+
+definition_of_done:
+  - "Every requirement is served by at least one task and every task serves a known requirement (REQUIREMENT_UNCOVERED, TASK_UNTRACED)."
+  - "Every task says how done is decided, and a document's acceptance never rests on judgement alone (TASK_NOT_CHECKABLE, DONE_ONLY_JUDGED)."
+  - "No task needs a repository or sources the project lacks (KIND_UNAVAILABLE)."
+  - "Dependencies exist, form no circle and never point to a later milestone; no milestone is empty (UNKNOWN_DEPENDENCY, DEPENDENCY_CYCLE, MILESTONE_ORDER, EMPTY_MILESTONE, UNKNOWN_MILESTONE)."
+  - "The plan is well-formed and within the task limit, and the files are the plan that was checked (PLAN_SCHEMA, TASK_ID_INVALID, TOO_MANY_TASKS, ARTIFACT_MISMATCH)."
+
+# Nothing is executed from a plan a person has not approved.
+approval:
+  required: true
+  high_consequence_tools: []

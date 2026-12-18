@@ -35,7 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .state import atomic_write_text, now_iso, read_state
 
-__all__ = ["FactoryError", "Line", "LineConfig", "StopRules", "add_job", "init_line", "restart_line", "retry_job", "run_line"]
+__all__ = ["FactoryError", "Line", "LineConfig", "StopRules", "add_job", "init_line", "reset_jobs", "restart_line", "retry_job", "run_line"]
 
 JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 PASSED = {"ACCEPTED", "APPROVED"}
@@ -270,6 +270,33 @@ def retry_job(line: Line, job_id: str, reviewer: str) -> dict[str, Any]:
     return state["jobs"][job_id]
 
 
+def reset_jobs(line: Line, job_ids: list[str], reason: str) -> list[str]:
+    """Put jobs back in the queue because their work is out of date, together with every job that depends on them.
+
+    Unlike :func:`retry_job` this is not about failure: the jobs' specification changed (a requirement
+    was edited, the plan was replaced). Earlier run directories are kept aside. Returns the reset ids.
+    """
+    jobs = {j.id: j for j in line.jobs()}
+    todo, seen = list(job_ids), []
+    while todo:
+        jid = todo.pop()
+        if jid in seen or jid not in jobs:
+            continue
+        seen.append(jid)
+        todo += [other.id for other in jobs.values() if jid in other.after]
+    state = line.refresh()
+    for jid in seen:
+        rec = state["jobs"].get(jid) or {"state": "queued"}
+        run_dir = line.runs / jid
+        n = int(rec.get("resets") or 0) + 1
+        if run_dir.exists():
+            run_dir.rename(line.runs / f"_{jid}.stale{n}")
+        state["jobs"][jid] = {"state": "queued", "resets": n, "reset_reason": reason, "reset_at": now_iso(),
+                              "retries": rec.get("retries", 0)}
+    line.save(state)
+    return sorted(seen)
+
+
 # --------------------------------------------------------------------------- #
 # running
 # --------------------------------------------------------------------------- #
@@ -333,7 +360,8 @@ def _stop_reason(state: dict[str, Any], rules: StopRules, order: list[str]) -> s
     return None
 
 
-async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = False, on_event: Any = None) -> dict[str, Any]:
+async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = False, on_event: Any = None,
+                   separate_agents: bool | None = None, manager: str | None = None) -> dict[str, Any]:
     """Work through the queue until it is empty, the line stops itself, or ``max_jobs`` were started.
 
     Returns the board. Safe to call again: finished jobs are not run twice, interrupted ones resume,
@@ -414,7 +442,8 @@ async def run_line(root: Path, *, max_jobs: int | None = None, host: bool = Fals
                 else:
                     result = await engine.run_workflow(
                         job.workflow or config.workflow, {**config.inputs, **job.inputs}, runs_root=line.runs, run_id=jid,
-                        corpus_dir=Path(job.corpus_dir) if job.corpus_dir else None, profile=config.profile, host=host)
+                        corpus_dir=Path(job.corpus_dir) if job.corpus_dir else None, profile=config.profile, host=host,
+                        separate_agents=separate_agents, manager=manager)
                 run = read_state(line.runs / jid)
                 _apply_run(rec, result.status, run)
             except Exception as exc:  # noqa: BLE001 - a job that cannot even start is a failed job, not a crashed line

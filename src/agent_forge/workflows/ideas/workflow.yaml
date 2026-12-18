@@ -1,0 +1,50 @@
+name: ideas
+final_node: package
+nodes:
+  # Before any idea exists, decide what a good idea is for this project: weights for five fixed criteria.
+  # Set first and by another role than the one that writes the ideas, so that they cannot be fitted to them.
+  - id: weigh
+    worker: workers/steps.py:weigh
+    kind: bounded
+    role: orchestrator
+    artifacts: {weights: weights.json}
+    brief:
+      objective: Decide how much each of the five criteria should count for this project, from its goal and requirements.
+      deliverable: Five whole-number weights adding up to 100, each with the reason it has that weight here.
+      out_of_scope:
+        - Proposing or judging ideas. You have seen none and will see none.
+  - id: ideate
+    worker: workers/steps.py:ideate
+    depends_on: [weigh]
+    kind: bounded
+    role: worker
+    output_schema: workers/steps.py:Ideas
+    artifacts: {ideas: ideas.json}
+    brief:
+      objective: Propose ideas that would serve the project's goal and that the project does not already contain.
+      deliverable: A few ideas, each specific enough that the owner could say yes or no and someone could test it cheaply.
+      done_when:
+        - Each idea says how it differs from what is planned and names the closest thing that already exists.
+        - Each idea has a first test and says what result would count as success.
+      out_of_scope:
+        - Restating planned work in new words, and ideas nobody could test.
+        - Adopting an idea. The owner decides.
+  - id: challenge
+    worker: workers/steps.py:challenge
+    kind: review
+    reviews: [ideate]
+    depends_on: [ideate]
+    role: verifier
+    input_keys: [goal, requirements, existing, min_score, context]
+    max_review_rounds: 2
+    artifacts: {challenge: challenge.json}
+    brief:
+      objective: Make the strongest honest case against each idea.
+      deliverable: One verdict per idea (keep, revise or drop) with the strongest objection in your own words.
+      out_of_scope:
+        - Proposing your own ideas and rewriting the ideas you were given.
+  - id: package
+    worker: workers/steps.py:package
+    depends_on: [weigh, ideate, challenge]
+    kind: script
+    artifacts: {proposals: proposals.md, data: proposals.json}
