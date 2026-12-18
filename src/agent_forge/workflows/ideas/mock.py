@@ -66,8 +66,19 @@ def responder(model: str, messages: list[dict[str, Any]], params: dict[str, Any]
         return "mock response (no task block in the prompt)"
     if task.get("task") == "ideate":
         return build(task)
+    if task.get("task") == "weigh":
+        return {"weights": {"impact": 30, "evidence": 20, "feasibility": 20, "novelty": 15, "testability": 15},
+                "reasons": {"impact": "A fixed default of the test double, which cannot read the goal.",
+                            "evidence": "The test double always gives this criterion one fifth of the total.",
+                            "feasibility": "Chosen mechanically by the stand-in and not derived from anything.",
+                            "novelty": "The stand-in splits what is left between the last two criteria.",
+                            "testability": "The remainder, so that the five numbers add up to one hundred."},
+                "summary": "Fixed weights from the offline stand-in."}
     if task.get("task") == "challenge":
         return {"verdicts": [{"idea_id": i["id"], "verdict": "keep",
+                              # canned scores that differ a little from idea to idea; the stand-in judges nothing
+                              "scores": {"impact": 4, "evidence": 3, "feasibility": 4, "novelty": 4 if n % 2 == 0 else 3, "testability": 4},
+                              "reasons": {k: "A canned score from the test double, not a judgement." for k in R.CRITERIA},
                               "strongest_objection": "A canned objection from the test double, which cannot weigh anything: nobody has shown demand.",
-                              "what_would_change_my_mind": "Evidence of demand."} for i in task.get("ideas") or []]}
+                              "what_would_change_my_mind": "Evidence of demand."} for n, i in enumerate(task.get("ideas") or [])]}
     return f"mock response (unknown task {task.get('task')!r})"

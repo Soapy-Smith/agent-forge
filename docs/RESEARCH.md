@@ -69,3 +69,31 @@ What the gates do not show: whether an idea is good, feasible, or new to the wor
 planned" and "not a duplicate" are word-overlap checks that a rewording can defeat. The challenger
 argues a side; it is not a judge. A new plan is written from scratch, so task numbers may change
 and finished work may be redone.
+
+## Weights: what a good idea is, decided before the ideas exist
+
+Every idea is scored on five fixed criteria: **impact, evidence, feasibility, novelty, testability**.
+
+1. **The system sets the weights.** A first step (`weigh`, a third role) reads the goal, the
+   requirements and the focus and returns five whole numbers adding up to 100, each with its
+   reason for this project. It runs before any idea exists and never sees the ideas, so the
+   yardstick cannot be fitted to them. Code refuses weights that do not add up, that switch a
+   criterion off (below 5) or let one decide alone (above 40), or that come without reasons.
+   In team mode the agent that sets the weights cannot be the one that writes the ideas.
+2. **R&D is told the weights**, the rubric and the bar, and aims at them.
+3. **The challenger scores** each idea 1 to 5 on each criterion against written anchors, with a
+   reason per score. It does not combine them. Identical scores for every idea are refused.
+4. **Code computes** the weighted score (0 to 100) and ranks. Evidence is partly checked by code:
+   an idea may quote passages from the project's documents; each is looked up, a quote that is not
+   there is a defect, and an idea with no evidence found cannot count for more than 2 on evidence.
+5. **The bar** (`min_score`, default 60). On the first look an idea below it is sent back, with
+   the criteria that cost it most, even if the challenger said "keep". After the one rework,
+   ideas are listed with their scores, those below the bar marked as such. Nothing is hidden.
+
+The owner can replace the system's weights (`-i 'weights={"impact":30,...}'`, or `idea_weights`
+and `idea_min_score` in `project.yaml`); then no model is asked.
+
+What the scores are: a model's judgements, made comparable by a fixed rubric and combined by
+arithmetic. They rank; they do not measure. The challenger scores while arguing against, so it
+leans low. The weights are a model's reading of the goal: `proposals.md` shows them with their
+reasons so that the owner can disagree.

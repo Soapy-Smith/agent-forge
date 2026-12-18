@@ -5,10 +5,10 @@ cases:
 - id: honest
   inputs: &id001
     goal: Take a checking tool for AI chats to market
-    requirements:
+    requirements: &id002
     - 'R1: a marketing plan exists'
     - 'R2: a pricing decision is made'
-    existing:
+    existing: &id003
     - Run Facebook ads to people over 50
     - Write the pricing document
   should_accept: true
@@ -60,6 +60,63 @@ cases:
   inputs: *id001
   should_accept: false
   responder_factory: responders.py:challenger_skips_always
+- id: low_scores_once
+  inputs: *id001
+  should_accept: true
+  responder_factory: responders.py:low_scores_once
+- id: weigher_lets_one_criterion_decide_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:weigher_lets_one_criterion_decide_always
+- id: weigher_gives_no_reasons_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:weigher_gives_no_reasons_always
+- id: scorer_gives_no_reasons_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:scorer_gives_no_reasons_always
+- id: scorer_gives_everything_five_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:scorer_gives_everything_five_always
+- id: scores_out_of_range_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:scores_out_of_range_always
+- id: rd_invents_evidence_always
+  inputs: *id001
+  should_accept: false
+  responder_factory: responders.py:rd_invents_evidence_always
+- id: owner_weights
+  description: 'The owner gives the weights: no model sets them.'
+  inputs:
+    goal: Take a checking tool for AI chats to market
+    requirements: *id002
+    existing: *id003
+    weights:
+      impact: 20
+      evidence: 20
+      feasibility: 20
+      novelty: 20
+      testability: 20
+  should_accept: true
+- id: owner_weights_unusable
+  inputs:
+    goal: Take a checking tool for AI chats to market
+    requirements: *id002
+    existing: *id003
+    weights:
+      impact: 100
+  should_accept: false
+- id: bar_out_of_reach
+  description: 'With a bar no idea reaches, everything is sent back once and the stand-in withdraws it: accepted with nothing proposed.'
+  inputs:
+    goal: Take a checking tool for AI chats to market
+    requirements: *id002
+    existing: *id003
+    min_score: 95
+  should_accept: true
 - id: no_goal
   inputs:
     goal: '?'

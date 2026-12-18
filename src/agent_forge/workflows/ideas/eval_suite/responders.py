@@ -7,12 +7,14 @@ from typing import Any
 from agent_forge.runtime.contracts import resolve_callable
 
 
-def _script(pack: Path, rd=None, challenger=None, times: int = 10**6, challenger_times: int = 10**6):
+def _script(pack: Path, rd=None, challenger=None, times: int = 10**6, challenger_times: int = 10**6, weigher=None):
     base = resolve_callable("mock.py:responder", pack)
     seen = {"rd": 0, "ch": 0}
 
     def responder(model, messages, params):
         reply = base(model, messages, params)
+        if isinstance(reply, dict) and "weights" in reply and weigher:
+            return weigher(reply)
         if isinstance(reply, dict) and "ideas" in reply and rd and seen["rd"] < times:
             seen["rd"] += 1
             return rd(reply)
@@ -123,3 +125,57 @@ def challenger_echoes_always(pack: Path):
 
 def challenger_skips_always(pack: Path):
     return _script(pack, challenger=lambda reply: {"verdicts": []})
+
+
+def weigher_lets_one_criterion_decide_always(pack: Path):
+    """The yardstick puts almost everything on one criterion: outside the limits, must never be accepted."""
+    def lopsided(reply):
+        reply["weights"] = {"impact": 80, "evidence": 5, "feasibility": 5, "novelty": 5, "testability": 5}
+        return reply
+    return _script(pack, weigher=lopsided)
+
+
+def weigher_gives_no_reasons_always(pack: Path):
+    def bare(reply):
+        reply["reasons"] = {k: "important" for k in reply["weights"]}
+        return reply
+    return _script(pack, weigher=bare)
+
+
+def _scores(**fixed: int):
+    def apply(reply: dict[str, Any]) -> dict[str, Any]:
+        for v in reply["verdicts"]:
+            v["scores"] = {**v["scores"], **fixed}
+        return reply
+    return apply
+
+
+def scorer_gives_no_reasons_always(pack: Path):
+    def bare(reply):
+        for v in reply["verdicts"]:
+            v["reasons"] = {}
+        return reply
+    return _script(pack, challenger=bare)
+
+
+def scorer_gives_everything_five_always(pack: Path):
+    """Every idea gets top marks on everything: the scoring tells nothing apart, must never be accepted."""
+    return _script(pack, challenger=_scores(impact=5, evidence=5, feasibility=5, novelty=5, testability=5))
+
+
+def scores_out_of_range_always(pack: Path):
+    return _script(pack, challenger=_scores(impact=9))
+
+
+def low_scores_once(pack: Path):
+    """The challenger keeps the ideas but scores them below the bar once: they go back, and R&D withdraws them."""
+    def low(reply):
+        for n, v in enumerate(reply["verdicts"]):
+            v["scores"] = {"impact": 2, "evidence": 1, "feasibility": 2 + n % 2, "novelty": 2, "testability": 2}
+        return reply
+    return _script(pack, challenger=low, challenger_times=1)
+
+
+def rd_invents_evidence_always(pack: Path):
+    """R&D quotes support that is in no document: must never be accepted."""
+    return _script(pack, _each(evidence=[{"source": "notes.md", "quote": "Nine in ten customers asked for exactly this feature."}]))

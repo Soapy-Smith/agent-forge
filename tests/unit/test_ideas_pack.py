@@ -38,6 +38,12 @@ def idea(**kw):
     return {**base, **kw}
 
 
+SCORES = {"impact": 4, "evidence": 3, "feasibility": 4, "novelty": 3, "testability": 5}
+WHY = {k: f"the idea earns this on {k} for a stated reason" for k in SCORES}
+WEIGHTS = {"impact": 30, "evidence": 20, "feasibility": 20, "novelty": 10, "testability": 20}
+WEIGH = {"weights": WEIGHTS, "reasons": {k: f"for this goal {k} counts this much because of where the project stands" for k in WEIGHTS}, "summary": "s"}
+
+
 def codes(ideas, sent_back=None, previous=None, **extra):
     return sorted({d.code for d in V.ideas_defects({"ideas": ideas, "nothing_new_because": extra.pop("why_none", "")}, {**INPUTS, **extra}, sent_back or [], previous, R)})
 
@@ -87,24 +93,69 @@ def test_an_idea_sent_back_must_change_or_go() -> None:
 
 def test_the_challenger_must_object_to_every_idea_in_its_own_words() -> None:
     ideas = [idea(), idea(id="I2", title="Printed guide by post")]
-    ok = {"idea_id": "I1", "verdict": "keep", "strongest_objection": "Turnout at a weekday library session may be a handful of people, too few to learn from."}
+    ok = {"idea_id": "I1", "verdict": "keep", "scores": SCORES, "reasons": WHY,
+          "strongest_objection": "Turnout at a weekday library session may be a handful of people, too few to learn from."}
     got = lambda vs: sorted({d.code for d in V.challenge_defects({"verdicts": vs, "findings": []}, ideas, R)})
-    assert got([ok, {**ok, "idea_id": "I2"}]) == []
+    other = {**ok, "idea_id": "I2", "scores": {**SCORES, "impact": 2}}
+    assert got([ok, other]) == []
+    assert got([ok, {**ok, "idea_id": "I2"}]) == ["SCORES_UNIFORM"]  # identical marks for different ideas tell nothing apart
+    assert got([ok, {**other, "scores": {**SCORES, "impact": 7}}]) == ["SCORE_INVALID"]
+    assert got([ok, {**other, "scores": {"impact": 3}}]) == ["SCORE_INVALID"]
+    assert got([ok, {**other, "reasons": {}}]) == ["SCORE_NOT_JUSTIFIED"]
     assert got([ok]) == ["CHALLENGE_INCOMPLETE"]
-    assert got([ok, ok, {**ok, "idea_id": "I2"}]) == ["CHALLENGE_UNKNOWN"]
-    assert got([ok, {**ok, "idea_id": "I2", "strongest_objection": "Looks good."}]) == ["CHALLENGE_NOT_GROUNDED"]
-    assert got([ok, {**ok, "idea_id": "I2", "strongest_objection": ideas[1]["idea"]}]) == ["CHALLENGE_NOT_GROUNDED"]
+    assert got([ok, ok, other]) == ["CHALLENGE_UNKNOWN"]
+    assert got([ok, {**other, "strongest_objection": "Looks good."}]) == ["CHALLENGE_NOT_GROUNDED"]
+    assert got([ok, {**other, "strongest_objection": ideas[1]["idea"]}]) == ["CHALLENGE_NOT_GROUNDED"]
+
+
+def test_weights_must_add_up_stay_within_limits_and_come_with_reasons() -> None:
+    bad = lambda w: bool(R.weight_problems(w))
+    assert not bad(WEIGHTS) and not bad({k: 20 for k in WEIGHTS})
+    assert bad({**WEIGHTS, "impact": 31}) and bad({"impact": 100})                       # not 100 / missing criteria
+    assert bad({"impact": 60, "evidence": 10, "feasibility": 10, "novelty": 10, "testability": 10})  # one criterion decides alone
+    assert bad({"impact": 40, "evidence": 40, "feasibility": 16, "novelty": 2, "testability": 2})    # a criterion switched off
+    assert bad({**WEIGHTS, "impact": 30.0}) and bad({**WEIGHTS, "charm": 0})
+    codes_of = lambda out: [d.code for d in V.weights_defects(out, R)]
+    assert codes_of(WEIGH) == []
+    assert codes_of({**WEIGH, "reasons": {k: "important" for k in WEIGHTS}}) == ["WEIGHTS_INVALID"]
+    assert codes_of({**WEIGH, "reasons": {k: "the same sentence given for every single criterion" for k in WEIGHTS}}) == ["WEIGHTS_INVALID"]
+    assert codes_of({"weights": {k: 20 for k in WEIGHTS}, "set_by": "owner"}) == []     # the owner owes the tool no reasons
+
+
+def test_the_weighted_score_is_arithmetic_and_unfound_evidence_is_capped() -> None:
+    assert R.weighted_score({k: 5 for k in WEIGHTS}, WEIGHTS) == 100.0 and R.weighted_score({k: 1 for k in WEIGHTS}, WEIGHTS) == 0.0
+    assert R.weighted_score(SCORES, WEIGHTS) == (30 * 3 + 20 * 2 + 20 * 3 + 10 * 2 + 20 * 4) / 4 == 72.5
+    capped = R.effective_scores({**SCORES, "evidence": 5}, evidenced=False)
+    assert capped["evidence"] == 2 and R.effective_scores({**SCORES, "evidence": 5}, evidenced=True)["evidence"] == 5
+    assert R.weakest({"impact": 2, "evidence": 5, "feasibility": 5, "novelty": 1, "testability": 5}, WEIGHTS) == ["impact", "novelty"]
+    docs = {"notes.md": "Trust and privacy are the top concerns of older adults.\nMost use YouTube."}
+    with_ev = idea(evidence=[{"source": "notes.md", "quote": "trust and privacy are the top concerns"}, {"source": "notes.md", "quote": "Nine in ten asked for this"}])
+    assert R.evidence_found(with_ev, docs) == (1, ["Nine in ten asked for this"])
+    got = [d.code for d in V.ideas_defects({"ideas": [with_ev]}, INPUTS, [], None, R, docs)]
+    assert got == ["EVIDENCE_NOT_FOUND"]
 
 
 def test_host_run_a_challenged_idea_is_revised_and_a_second_objection_travels_with_it(tmp_path: Path) -> None:
     go = lambda: asyncio.run(engine.resume_run("r", runs_root=tmp_path, retry_blocked=False))
     asyncio.run(engine.run_workflow("ideas", INPUTS, runs_root=tmp_path, run_id="r", host=True, separate_agents=True, manager="lead", use_memory=False))
     store = RunStore.open(tmp_path, "r")
+    assert [p["request_id"] for p in H.pending_requests(store)] == ["weigh.a1.c1"]  # the yardstick is set before any idea exists
+    with pytest.raises(ValueError, match="not waiting"):
+        H.submit_answer(store, "ideate.a1.c1", {"ideas": []}, answered_by="rd-1")
+    H.submit_answer(store, "weigh.a1.c1", {**WEIGH, "weights": {**WEIGHTS, "impact": 90}}, answered_by="strategist-1")
+    assert go().pending[0]["request_id"] == "weigh.a2.c1"  # a lopsided yardstick is refused
+    H.submit_answer(store, "weigh.a2.c1", WEIGH, answered_by="strategist-1")
+    first = go()
+    assert first.pending[0]["request_id"] == "ideate.a1.c1"
+    brief = json.loads(H.request_path(store, "ideate.a1.c1").read_text())["messages"][-1]["content"]
+    assert '"testability": 20' in brief and '"bar": 60' in brief  # R&D is told what counts and how much
+    with pytest.raises(ValueError, match="already answered"):
+        H.submit_answer(store, "ideate.a1.c1", {"ideas": []}, answered_by="strategist-1")  # who sets the yardstick does not write the ideas
     H.submit_answer(store, "ideate.a1.c1", {"ideas": [idea()], "nothing_new_because": ""}, answered_by="rd-1")
     assert go().pending[0]["request_id"] == "challenge.a1.c1"
     asked = json.loads(H.request_path(store, "challenge.a1.c1").read_text())["messages"][-1]["content"]
     assert '"may_send_back": true' in asked and "Facebook ad test" in asked
-    verdict = {"idea_id": "I1", "verdict": "revise", "strongest_objection": "A weekday library session may draw a handful of people, too few to learn anything from.",
+    verdict = {"idea_id": "I1", "verdict": "revise", "scores": SCORES, "reasons": WHY, "strongest_objection": "A weekday library session may draw a handful of people, too few to learn anything from.",
                "what_would_change_my_mind": "A librarian's estimate of turnout."}
     H.submit_answer(store, "challenge.a1.c1", {"verdicts": [verdict]}, answered_by="challenger-1")
     again = go()
@@ -117,6 +168,33 @@ def test_host_run_a_challenged_idea_is_revised_and_a_second_objection_travels_wi
     H.submit_answer(store, second.pending[0]["request_id"], {"verdicts": [{**verdict, "verdict": "drop"}]}, answered_by="challenger-1")
     assert go().status == "ACCEPTED"  # after its one send-back the challenger's objection is reported, not enforced
     text = (tmp_path / "r" / "workspace" / "proposals.md").read_text()
-    assert "Ask three librarians" in text and "Challenger (drop):** A weekday library session" in text and "None is adopted" in text
+    assert "Ask three librarians" in text and "Challenger: drop." in text and "strongest objection:** A weekday library session" in text and "None is adopted" in text
     data = json.loads((tmp_path / "r" / "workspace" / "proposals.json").read_text())
     assert data["proposals"][0]["standing"] == "contested by the challenger"
+    # no evidence was quoted, so the evidence score of 3 counts as 2: (30*3 + 20*1 + 20*3 + 10*2 + 20*4) / 4
+    assert data["proposals"][0]["weighted_score"] == 67.5 and data["proposals"][0]["evidence_capped"] and data["proposals"][0]["meets_bar"]
+    assert data["weights"] == WEIGHTS and data["weights_set_by"] == "system"
+    assert "| testability | 20 | for this goal testability counts this much" in text and "**Weighted score 67.5** (meets the bar of 60)" in text
+
+
+def test_a_kept_idea_below_the_bar_is_sent_back_and_still_shown_if_it_stays_below(tmp_path: Path) -> None:
+    go = lambda: asyncio.run(engine.resume_run("r", runs_root=tmp_path, retry_blocked=False))
+    asyncio.run(engine.run_workflow("ideas", {**INPUTS, "weights": WEIGHTS}, runs_root=tmp_path, run_id="r", host=True, use_memory=False))
+    store = RunStore.open(tmp_path, "r")
+    assert [p["request_id"] for p in H.pending_requests(store)] == ["ideate.a1.c1"]  # the owner's weights: nobody is asked for them
+    H.submit_answer(store, "ideate.a1.c1", {"ideas": [idea()], "nothing_new_because": ""}, answered_by="x")
+    go()
+    low = {"idea_id": "I1", "verdict": "keep", "scores": {"impact": 2, "evidence": 2, "feasibility": 3, "novelty": 2, "testability": 3}, "reasons": WHY,
+           "strongest_objection": "A weekday library session may draw a handful of people, too few to learn anything from."}
+    H.submit_answer(store, "challenge.a1.c1", {"verdicts": [low]}, answered_by="x")
+    back = go()
+    assert back.pending[0]["request_id"] == "ideate.a2.c1"  # "keep" does not save an idea that scores below the bar
+    order = json.loads(H.request_path(store, "ideate.a2.c1").read_text())["messages"][-1]["content"]
+    assert "weighted score 35.0 (the bar is 60)" in order and "impact 2/5 (weight 30)" in order  # told where it loses most
+    better = idea(first_test="Ask three librarians how many people come to their weekday technology sessions before holding any session.")
+    H.submit_answer(store, "ideate.a2.c1", {"ideas": [better], "nothing_new_because": ""}, answered_by="x")
+    again = go()
+    H.submit_answer(store, again.pending[0]["request_id"], {"verdicts": [low]}, answered_by="x")
+    assert go().status == "ACCEPTED"
+    text = (tmp_path / "r" / "workspace" / "proposals.md").read_text()
+    assert "1 idea(s) for the owner to decide, 0 at or above the bar" in text and "These weights were given by the owner" in text

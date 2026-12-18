@@ -12,6 +12,81 @@ COSTS = ("small", "medium", "large")
 VERDICTS = ("keep", "revise", "drop")
 SAME_IDEA = 0.6        # word overlap above which two ideas count as one
 ALREADY_PLANNED = 0.6  # share of an idea's title words found in one planned item
+# What makes an idea good, as five criteria. The weights are set per run by the system (the `weigh` step) from the
+# project's goal, before any idea exists, or given by the owner. Scores are 1 to 5 against these anchors.
+CRITERIA = {
+    "impact": "How far it would move the project's goal if it worked. 1: barely; 3: a clear, modest gain; 5: changes the outcome.",
+    "evidence": "How well the case for it rests on the research and documents given, not on assertion. 1: none; 3: one relevant finding; "
+                "5: several findings that point the same way.",
+    "feasibility": "Whether this owner could really do it at the stated cost, with what exists. 1: needs things that do not exist; "
+                   "3: doable with real effort; 5: could start this week.",
+    "novelty": "How different it is from the plan and from what already exists. 1: a rewording of the plan or a common practice; "
+               "3: a known practice new to this project; 5: nobody appears to do this.",
+    "testability": "How cheaply and decisively the first test could prove it wrong. 1: no real test; 3: a test with a fuzzy result; "
+                   "5: a cheap test with a clear pass or fail.",
+}
+MIN_WEIGHT, MAX_WEIGHT = 5, 40   # no criterion may be switched off or allowed to decide alone
+DEFAULT_BAR = 60                 # weighted score (0-100) an idea needs to be put forward as meeting the bar
+UNEVIDENCED_CAP = 2              # the most an idea can score on evidence when none of its evidence was found in the documents
+
+
+def weight_problems(weights: Any) -> list[str]:
+    if not isinstance(weights, dict) or set(weights) != set(CRITERIA):
+        return [f"weights must give exactly these criteria: {', '.join(CRITERIA)}"]
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in weights.values()):
+        return ["each weight must be a whole number"]
+    out = []
+    if sum(weights.values()) != 100:
+        out.append(f"the weights must add up to 100 (they add up to {sum(weights.values())})")
+    off = [k for k, v in weights.items() if not MIN_WEIGHT <= v <= MAX_WEIGHT]
+    if off:
+        out.append(f"each weight must be between {MIN_WEIGHT} and {MAX_WEIGHT}: {', '.join(off)}")
+    return out
+
+
+def bar(inputs: dict[str, Any]) -> int:
+    try:
+        n = int(inputs["min_score"]) if inputs.get("min_score") is not None else DEFAULT_BAR
+    except (TypeError, ValueError):
+        n = DEFAULT_BAR
+    return max(0, min(100, n))
+
+
+def score_problems(scores: Any) -> list[str]:
+    if not isinstance(scores, dict) or set(scores) != set(CRITERIA):
+        return [f"scores must give exactly these criteria: {', '.join(CRITERIA)}"]
+    bad = [k for k, v in scores.items() if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 5]
+    return [f"each score must be a whole number from 1 to 5: {', '.join(bad)}"] if bad else []
+
+
+def effective_scores(scores: dict[str, int], evidenced: bool) -> dict[str, int]:
+    """The scores that count: without evidence found in the documents, the evidence score is capped."""
+    return {**scores, "evidence": scores["evidence"] if evidenced else min(scores["evidence"], UNEVIDENCED_CAP)}
+
+
+def weighted_score(scores: dict[str, int], weights: dict[str, int]) -> float:
+    """0 to 100: each criterion contributes its weight times how far its score is from 1 towards 5."""
+    return round(sum(weights[k] * (scores[k] - 1) / 4 for k in CRITERIA), 1)
+
+
+def weakest(scores: dict[str, int], weights: dict[str, int], n: int = 2) -> list[str]:
+    """The criteria that cost the idea most: weight times the points it lost."""
+    return sorted(CRITERIA, key=lambda k: -weights[k] * (5 - scores[k]))[:n]
+
+
+def evidence_found(idea: dict[str, Any], documents: dict[str, str]) -> tuple[int, list[str]]:
+    """(how many of the idea's evidence quotes are in the named document, the ones that are not)."""
+    found, missing = 0, []
+    for e in idea.get("evidence") or []:
+        quote = fold((e or {}).get("quote")) if isinstance(e, dict) else ""
+        text = fold(documents.get(str((e or {}).get("source") or ""), "")) if isinstance(e, dict) else ""
+        if word_count(quote) >= 3 and quote in text:
+            found += 1
+        else:
+            missing.append(str((e or {}).get("quote") or "")[:100] if isinstance(e, dict) else "?")
+    return found, missing
+
+
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 _REQ = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_.-]{0,15})\s*:")
 _STOP = frozenset(["a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "their", "this", "to", "with", "will", "would", "we", "our", "not", "no", "can", "could", "should", "than", "then", "them", "they", "you", "your", "new", "more", "most", "one", "use", "using", "used", "make", "makes", "add", "adds"])

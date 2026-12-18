@@ -73,6 +73,10 @@ class ProjectConfig(BaseModel):
     references: list[str] = Field(default_factory=list)
     # The agents that answer can open web pages: allows research tasks. The runtime itself never goes online.
     web_research: bool = False
+    # Ideas tasks: left empty, the system sets the weights of what a good idea is from the goal. The owner may fix them
+    # here (impact, evidence, feasibility, novelty, testability: whole numbers adding up to 100) and move the bar.
+    idea_weights: dict[str, int] = Field(default_factory=dict)
+    idea_min_score: int | None = None
     max_tasks: int = 12
     max_parallel: int = 2
 
@@ -219,7 +223,9 @@ def _job_spec(task: dict[str, Any], cfg: ProjectConfig, project: Project, kinds:
             "goal": cfg.goal, "requirements": [f"{r.id}: {r.text}" for r in cfg.requirements], "focus": task.get("focus") or task.get("objective") or "",
             # everything the plan already contains: an idea has to differ from these
             "existing": [f"{t.get('title')}: {t.get('objective')}" for tid, t in (tasks or {}).items() if tid != task.get("id")],
-            "context": context}}
+            "context": context,
+            **({"weights": dict(cfg.idea_weights)} if cfg.idea_weights else {}),
+            **({"min_score": cfg.idea_min_score} if cfg.idea_min_score is not None else {})}}
     if kind == "brief":
         return {"workflow": "verified_brief", "inputs": {"question": task["question"], **({"audience": cfg.audience} if cfg.audience else {})},
                 "corpus_dir": cfg.sources}

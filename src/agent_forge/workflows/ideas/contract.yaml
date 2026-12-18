@@ -1,6 +1,6 @@
 # ideas - R&D proposals for a project: new ideas, each traced, testable and argued against.
 name: ideas
-version: 0.1.0
+version: 0.2.0
 description: >
   The R&D worker proposes ideas the project does not already contain. Each idea says what it is,
   which requirement it serves (or that it widens the project), how it differs from what is already
@@ -8,8 +8,10 @@ description: >
   would look like. Code checks that each idea is complete, traced, distinct from the others and not
   already planned. A challenger, given only the ideas, argues the strongest case against each and
   can send an idea back once; after that its objection travels with the proposal. Nothing is adopted
-  here: the proposals go to the project's owner. The gates cannot tell whether an idea is good or
-  really new; they make sure it is specific enough to be judged.
+  here: the proposals go to the project's owner. The system sets weights for what a good idea
+  is here (or the owner gives them), R&D aims at them, the challenger scores each idea against a fixed
+  rubric, and code computes the weighted score and applies the bar. The scores are a model's
+  judgement made comparable, not a measurement: the gates cannot tell whether an idea is good or new.
 
 inputs:
   goal:         {type: string,  required: true, description: What the project must achieve.}
@@ -18,6 +20,8 @@ inputs:
   context:      {type: array,   required: false, default: [], description: Paths of earlier work (research notes, documents) shown to the R&D worker as data.}
   focus:        {type: string,  required: false, default: "", description: Where to look for ideas, if the owner wants to steer.}
   max_ideas:    {type: integer, required: false, default: 5, description: Upper limit on ideas (1 to 8).}
+  weights:      {type: object,  required: false, default: {}, description: "The owner's own weights for impact, evidence, feasibility, novelty, testability (whole numbers adding up to 100, each 5 to 40). Left out, the system sets them from the goal before any idea exists."}
+  min_score:    {type: integer, required: false, default: 60, description: The weighted score (0 to 100) an idea needs to be put forward as meeting the bar.}
 
 required_outputs:
   - {name: proposals, path: proposals.md,   description: The ideas for the owner, each with the challenger's strongest objection.}
@@ -37,6 +41,7 @@ gates:
   PreToolUse:
     - {name: no_secrets_in_writes, type: builtin, target: no_secrets, matcher: "^write_file$"}
   PreStop:
+    - {name: verify_weights,   type: python, target: "evals/verify.py:weigh",     matcher: "^weigh$"}
     - {name: verify_ideas,     type: python, target: "evals/verify.py:ideate",    matcher: "^ideate$"}
     - {name: verify_challenge, type: python, target: "evals/verify.py:challenge", matcher: "^challenge$"}
     - {name: verify_package,   type: python, target: "evals/verify.py:packaged",  matcher: "^package$"}
@@ -44,6 +49,9 @@ gates:
 
 definition_of_done:
   - "The run was given a goal (INPUT_INVALID)."
+  - "The weights were fixed before any idea existed: five criteria adding up to 100, none switched off and none deciding alone, each with a reason (WEIGHTS_INVALID), and they did not change afterwards (WEIGHTS_CHANGED)."
+  - "Evidence an idea quotes is in the documents it names (EVIDENCE_NOT_FOUND)."
+  - "Every idea was scored on every criterion with a reason, and the scores tell the ideas apart (SCORE_INVALID, SCORE_NOT_JUSTIFIED, SCORES_UNIFORM)."
   - "Every idea is complete: what, why, how it differs, the closest existing thing, a first test and what success looks like (IDEA_INCOMPLETE, PRIOR_ART_MISSING, UNTESTABLE)."
   - "Every idea serves a known requirement or says that it widens the project (NOT_TRACED)."
   - "No two ideas are the same idea, and none repeats what the project already plans (DUPLICATE_IDEA, ALREADY_PLANNED)."

@@ -1,8 +1,21 @@
 name: ideas
 final_node: package
 nodes:
+  # Before any idea exists, decide what a good idea is for this project: weights for five fixed criteria.
+  # Set first and by another role than the one that writes the ideas, so that they cannot be fitted to them.
+  - id: weigh
+    worker: workers/steps.py:weigh
+    kind: bounded
+    role: orchestrator
+    artifacts: {weights: weights.json}
+    brief:
+      objective: Decide how much each of the five criteria should count for this project, from its goal and requirements.
+      deliverable: Five whole-number weights adding up to 100, each with the reason it has that weight here.
+      out_of_scope:
+        - Proposing or judging ideas. You have seen none and will see none.
   - id: ideate
     worker: workers/steps.py:ideate
+    depends_on: [weigh]
     kind: bounded
     role: worker
     output_schema: workers/steps.py:Ideas
@@ -22,7 +35,7 @@ nodes:
     reviews: [ideate]
     depends_on: [ideate]
     role: verifier
-    input_keys: [goal, requirements, existing]
+    input_keys: [goal, requirements, existing, min_score, context]
     max_review_rounds: 2
     artifacts: {challenge: challenge.json}
     brief:
@@ -32,6 +45,6 @@ nodes:
         - Proposing your own ideas and rewriting the ideas you were given.
   - id: package
     worker: workers/steps.py:package
-    depends_on: [ideate, challenge]
+    depends_on: [weigh, ideate, challenge]
     kind: script
     artifacts: {proposals: proposals.md, data: proposals.json}

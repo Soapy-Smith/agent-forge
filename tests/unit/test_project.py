@@ -123,7 +123,7 @@ async def test_a_deliverable_run_records_how_each_criterion_was_checked(tmp_path
 
 
 async def test_bundled_suites(tmp_path):
-    for name, cases, repaired in (("deliverable", 15, 5), ("project_plan", 8, 1), ("research", 17, 3), ("ideas", 14, 3)):
+    for name, cases, repaired in (("deliverable", 15, 5), ("project_plan", 8, 1), ("research", 17, 3), ("ideas", 24, 5)):
         s = (await evalsuite.run_suite(evalsuite.find_suite(name), out_dir=tmp_path / name))["summary"]
         assert s["ran"] == s["correct"] == cases and s["false_accepts"] == 0 and s["false_rejects"] == 0, name
         assert s["repaired_then_accepted"] == repaired
