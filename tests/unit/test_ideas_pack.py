@@ -198,3 +198,30 @@ def test_a_kept_idea_below_the_bar_is_sent_back_and_still_shown_if_it_stays_belo
     assert go().status == "ACCEPTED"
     text = (tmp_path / "r" / "workspace" / "proposals.md").read_text()
     assert "1 idea(s) for the owner to decide, 0 at or above the bar" in text and "These weights were given by the owner" in text
+
+
+def test_an_unchanged_idea_keeps_its_first_scores_when_the_challenger_looks_again(tmp_path: Path) -> None:
+    """Asking the scorer twice gives different numbers; the ranking must not move for an idea that did not."""
+    go = lambda: asyncio.run(engine.resume_run("r", runs_root=tmp_path, retry_blocked=False))
+    asyncio.run(engine.run_workflow("ideas", {**INPUTS, "weights": WEIGHTS}, runs_root=tmp_path, run_id="r", host=True, use_memory=False))
+    store = RunStore.open(tmp_path, "r")
+    steady = idea()
+    weak = idea(id="I2", title="Printed guide by post", idea="Mail a large-type printed guide to anyone who asks for one through a paper form in a magazine.")
+    H.submit_answer(store, "ideate.a1.c1", {"ideas": [steady, weak], "nothing_new_because": ""}, answered_by="x")
+    go()
+    objection = "A weekday session may draw a handful of people, which is too few to learn anything useful from."
+    good = {"idea_id": "I1", "verdict": "keep", "scores": SCORES, "reasons": WHY, "strongest_objection": objection}
+    poor = {"idea_id": "I2", "verdict": "revise", "scores": {k: 2 for k in SCORES}, "reasons": WHY, "strongest_objection": objection}
+    H.submit_answer(store, "challenge.a1.c1", {"verdicts": [good, poor]}, answered_by="x")
+    back = go()
+    changed = {**weak, "first_test": "Place one small advertisement in one local paper and count the forms that come back in a month."}
+    H.submit_answer(store, back.pending[0]["request_id"], {"ideas": [steady, changed], "nothing_new_because": ""}, answered_by="x")
+    again = go()
+    moody = {**good, "scores": {k: 1 for k in SCORES}}       # the same idea, scored far lower the second time
+    fairer = {**poor, "scores": {k: 4 for k in SCORES}}      # the changed idea is scored afresh
+    H.submit_answer(store, again.pending[0]["request_id"], {"verdicts": [moody, fairer]}, answered_by="x")
+    assert go().status == "ACCEPTED"
+    data = {p["id"]: p for p in json.loads((tmp_path / "r" / "workspace" / "proposals.json").read_text())["proposals"]}
+    assert data["I1"]["scores"] == {**SCORES, "evidence": 2} and data["I1"]["scores_carried_over"] and data["I1"]["weighted_score"] == 67.5
+    assert data["I2"]["scores"]["impact"] == 4 and not data["I2"]["scores_carried_over"]
+    assert "its first scores stand" in (tmp_path / "r" / "workspace" / "proposals.md").read_text()

@@ -1,6 +1,6 @@
 # ideas - R&D proposals for a project: new ideas, each traced, testable and argued against.
 name: ideas
-version: 0.2.0
+version: 0.2.1
 description: >
   The R&D worker proposes ideas the project does not already contain. Each idea says what it is,
   which requirement it serves (or that it widens the project), how it differs from what is already

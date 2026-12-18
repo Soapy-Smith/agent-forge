@@ -100,6 +100,7 @@ class Challenge(ReviewReport):
     look: int = 1
     challenged_output: dict[str, Any] = Field(default_factory=dict)
     totals: dict[str, float] = Field(default_factory=dict)   # weighted score per idea, computed by code
+    carried_over: list[str] = Field(default_factory=list)    # ideas that did not change: their first scores stand
     bar: int = 60
 
 
@@ -270,6 +271,23 @@ async def challenge(ctx: WorkerContext) -> Challenge:
             response_model=ChallengeReply, node_id=ctx.node_id,
         )
         verdicts = list(response.parsed.verdicts)
+    # An idea that did not change keeps the scores it got on the first look. Scoring the same text twice gives
+    # different numbers, and a ranking must not move because the scorer was asked again.
+    carried: list[str] = []
+    if look > 1:
+        res = await ctx.harness.call_tool("read_file", {"path": "challenge.json"}, node_id=ctx.node_id, attempt=ctx.attempt)
+        try:
+            prev = json.loads((res.output or {}).get("content") or "{}") if res.ok else {}
+        except (AttributeError, TypeError, json.JSONDecodeError):
+            prev = {}
+        old_ideas = {str(i.get("id")): i for i in ((prev.get("challenged_output") or {}).get("ideas") or [])}
+        old_verdicts = {str(v.get("idea_id")): v for v in prev.get("verdicts") or []}
+        now = {str(i.get("id")): i for i in ideas}
+        for v in verdicts:
+            old, was = old_ideas.get(v.idea_id), old_verdicts.get(v.idea_id) or {}
+            if old and v.idea_id in now and R.unchanged(old, now[v.idea_id]) and not R.score_problems(was.get("scores")) and not R.score_problems(v.scores):
+                v.scores, v.reasons = dict(was["scores"]), dict(was.get("reasons") or {})
+                carried.append(v.idea_id)
     totals: dict[str, float] = {}
     findings = []
     for v in verdicts:
@@ -288,7 +306,7 @@ async def challenge(ctx: WorkerContext) -> Challenge:
                        + (f" What costs it most: {weak}" if weak else ""), "evidence": "",
             "remedy": ("Withdraw the idea, or change it so that the objection no longer holds." if v.verdict == "drop"
                        else "Change the idea where it loses most, so that it answers the objection; withdraw it if it cannot reach the bar honestly.")})
-    report = Challenge(findings=findings, verdicts=verdicts, look=look, challenged_output=upstream, totals=totals, bar=bar,
+    report = Challenge(findings=findings, verdicts=verdicts, look=look, challenged_output=upstream, totals=totals, bar=bar, carried_over=carried,
                        summary=f"{len(ideas)} idea(s) challenged on look {look}: " + ", ".join(
                            f"{sum(1 for v in verdicts if v.verdict == k)} {k}" for k in R.VERDICTS))
     await _write(ctx, "challenge.json", json.dumps(report.model_dump(mode="json"), indent=2) + "\n")
@@ -314,6 +332,7 @@ async def package(ctx: WorkerContext) -> dict[str, Any]:
                           "scores": scores, "score_reasons": v.get("reasons") or {}, "evidence_found": evidenced,
                           "evidence_capped": bool(scores) and scores["evidence"] != v["scores"]["evidence"],
                           "weighted_score": total, "meets_bar": total >= bar,
+                          "scores_carried_over": idea["id"] in (chk.get("carried_over") or []),
                           "standing": "supported by the challenger" if v.get("verdict") == "keep" else "contested by the challenger"})
     proposals.sort(key=lambda p: -p["weighted_score"])
     lines = ["# R&D proposals", "", f"**Goal:** {one(inputs.get('goal'))}", ""]
@@ -339,7 +358,8 @@ async def package(ctx: WorkerContext) -> dict[str, Any]:
                   + " | ".join(str(p["scores"].get(k, "-")) for k in R.CRITERIA) + f" | {p['challenger_verdict']} | {p['cost']} |" for p in proposals]
         for p in proposals:
             lines += ["", f"## {p['id']}. {one(p['title'])}", "",
-                      f"**Weighted score {p['weighted_score']}** ({'meets' if p['meets_bar'] else 'below'} the bar of {bar}). Challenger: {p['challenger_verdict']}.", "",
+                      f"**Weighted score {p['weighted_score']}** ({'meets' if p['meets_bar'] else 'below'} the bar of {bar}). Challenger: {p['challenger_verdict']}."
+                      + (" The idea did not change after the first look, so its first scores stand." if p["scores_carried_over"] else ""), "",
                       one(p["idea"]), "",
                       f"- **Why:** {one(p.get('why'))}",
                       f"- **Serves:** {', '.join(p.get('serves') or []) or '-'}" + (" (widens the project beyond its requirements)" if p.get("widens_scope") else ""),
