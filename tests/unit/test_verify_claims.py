@@ -985,7 +985,9 @@ def test_claim_unused_is_a_warning_in_free_prose_mode(base, tmp_path):
 
 def test_every_defect_code_has_a_case():
     expected = set().union(*(e for _, _, e in EVIDENCE_CASES.values()), *(e for _, e, _ in DRAFT_CASES.values()),
-                           *(e for _, e in EMPTY_CASES.values()), {"CLAIM_UNUSED"})
+                           *(e for _, e in EMPTY_CASES.values()), {"CLAIM_UNUSED"},
+                           # exercised in tests/unit/test_team_harness.py (it needs a review finding in the context)
+                           {"REVIEW_FINDING_UNRESOLVED"})
     assert set(G.DEFECT_CODES) - expected == set()
     assert expected <= set(G.DEFECT_CODES)
 

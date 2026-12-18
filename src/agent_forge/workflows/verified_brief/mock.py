@@ -12,6 +12,8 @@ and builds a schema-valid reply *extractively* with the pack's own deterministic
 * ``challenge`` returns relevant sentences that give a different figure for the same quantity
   than a sentence from another file, then relevant sentences that carry a qualifying cue word
   (restated, risk, excludes, unaudited, ...);
+* ``review_fidelity`` marks a shortened claim ``distorts`` exactly when it drops a word of the pack's
+  qualifier list (it cannot judge meaning);
 * ``synthesize`` returns a title made of the question and the ids of all verified claims;
 * when nothing is relevant it returns no claims and says so in ``gaps`` - it never fills a gap;
 * on a retry it rebuilds from the sources; if the previous attempt had a claim that a defect
@@ -129,6 +131,21 @@ def responder(model: str, messages: list[dict[str, Any]], params: dict[str, Any]
     if task is None:
         return "mock response (no task block in the prompt)"
     kind = task.get("task")
+    if kind == "plan_search":
+        # the stand-in proposes one keyword query built from the question's content words
+        rules = _load("evals/rules.py")
+        words = list(dict.fromkeys(rules.content_words(str(task.get("question") or ""))))
+        return {"queries": [" ".join(words)] if words else []}
+    if kind == "review_fidelity":
+        # the stand-in knows no language: it flags a claim exactly when it drops a listed qualifying word
+        rules = _load("evals/rules.py")
+        verdicts = []
+        for pair in task.get("pairs") or []:
+            missed = rules.dropped_qualifiers(pair.get("claim"), pair.get("quote"))
+            verdicts.append({"node": pair.get("node"), "claim_id": pair.get("claim_id"),
+                             "verdict": "distorts" if missed else "faithful", "dropped": missed[0] if missed else "",
+                             "reason": "a qualifying word of the quote is missing" if missed else "nothing limiting was left out"})
+        return {"verdicts": verdicts}
     if kind in ("discover", "challenge"):
         return build_packet(task)
     if kind == "synthesize":

@@ -7,18 +7,61 @@ nodes:
     role: worker
     output_schema: EvidencePacket
     input_keys: [question, max_claims]
-    artifacts: {evidence: evidence/discover.json}
+    artifacts: {evidence: evidence/discover.json, retrieval: evidence/discover.retrieval.json, coverage: evidence/discover.coverage.json}
+    brief:
+      objective: Find the statements in the corpus that directly answer the question.
+      deliverable: An evidence packet of claims, each tied to a verbatim whole-sentence quote of a retrieved source.
+      done_when:
+        - Every sentence that addresses the question is a claim, or a gap says the sources do not cover it.
+        - Each claim text says no more than its quote.
+      out_of_scope:
+        - Weighing the evidence or answering the question.
+        - Counter-evidence (the challenge branch looks for it).
   - id: challenge           # Branch B: counter-evidence, runs in parallel with discover
     worker: workers/challenge.py:run
     kind: bounded
     role: verifier
     output_schema: EvidencePacket
     input_keys: [question, max_claims]
-    artifacts: {evidence: evidence/challenge.json}
+    artifacts: {evidence: evidence/challenge.json, retrieval: evidence/challenge.retrieval.json, coverage: evidence/challenge.coverage.json}
+    brief:
+      objective: Find what in the corpus contradicts, restates or qualifies the obvious answer to the question.
+      deliverable: An evidence packet whose claims are all marked as contradicting, each with a verbatim quote.
+      done_when:
+        - Both sides of every figure conflict among the retrieved sentences are reported.
+        - A gap states it plainly when no counter-evidence was found.
+      out_of_scope:
+        - Deciding which side is right.
+  - id: review              # clean-context check of the one thing the gates cannot prove
+    worker: workers/review.py:run
+    kind: review
+    reviews: [discover, challenge]
+    depends_on: [discover, challenge]
+    role: orchestrator      # a different role than either author
+    max_review_rounds: 1
+    output_schema: workers/review.py:FidelityReview
+    artifacts: {review: evidence/review.json}
+    brief:
+      objective: Judge whether each shortened claim still says what its quote says.
+      deliverable: One verdict per shortened claim; for a distortion, the exact words of the quote that were left out.
+      done_when:
+        - Every shortened claim has a verdict.
+      constraints:
+        - You see only claim and quote pairs. Judge nothing else.
+      out_of_scope:
+        - Rewriting or accepting a claim. You can only send it back.
+        - Whether the claim is true or relevant.
   - id: synthesize          # fan-in: merge both packets into one bounded, cited brief
     worker: workers/synthesize.py:run
-    depends_on: [discover, challenge]
+    depends_on: [discover, challenge, review]
     kind: bounded
     role: orchestrator
     output_schema: DraftArtifact
     artifacts: {brief: brief.md, evidence: evidence.json}
+    brief:
+      objective: Choose which verified claims the brief uses and in what order.
+      deliverable: A title and an ordered list of claim ids. The runtime renders the brief from them.
+      done_when:
+        - Every contradicting claim is included.
+      out_of_scope:
+        - Writing prose, changing a claim, or adding anything that is not a verified claim.

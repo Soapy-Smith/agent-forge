@@ -182,12 +182,13 @@ async def test_normal_execution(tmp_path):
     assert {"mock.py", "evals/rules.py", "corpus/03_auditor_memo.md"} <= set(state["manifest"])
     log = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(ws), "log", "--oneline"], capture_output=True, text=True,
                                    check=False)).stdout
-    assert log.count("accepted") == 3
+    assert log.count("accepted") == 4  # discover, challenge, review, synthesize
     # the eval doubles as a standalone CI check of the finished workspace
     done = ci(ws)
     assert done.returncode == 0, done.stdout
-    # an honest run needs 8 + 9 + 2 tool calls; the contract's budget is not padding for waste
-    assert r.budget["tool_calls"] == 19 and r.budget["tool_budget"] == 40
+    # an honest run needs 8 + 9 + 1 + 2 tool calls (outline, recall, searches, three writes and a memory proposal per
+    # branch; the review writes its report); the budget is not padding
+    assert r.budget["tool_calls"] == 20 and r.budget["tool_budget"] == 48
 
 
 async def test_missing_evidence_is_stated_not_fabricated(tmp_path):
@@ -223,8 +224,12 @@ async def test_hallucinated_quote_is_repaired_with_specific_defects(tmp_path):
         "attempt 2 must receive the rejected output, not just the defect"
     assert RULES.parse_task_block(st["prompts"][0])["previous_output"] is None
     # the retry re-prompts the model; it does not search and read the corpus again
-    assert tool_calls(r.run_dir, "discover", "search_corpus") == 1
-    assert tool_calls(r.run_dir, "discover", "write_file") == 2
+    assert tool_calls(r.run_dir, "discover", "search_passages") == 2  # the question + one planned query, once
+    # attempt 1 writes retrieval, coverage and the packet; the repair reads the retrieval back and writes one packet
+    assert tool_calls(r.run_dir, "discover", "write_file") == 4 and tool_calls(r.run_dir, "discover", "read_file") == 1
+    assert tool_calls(r.run_dir, "discover", "corpus_outline") == 1
+    plans = [e for e in events(r.run_dir, "llm.call") if e.get("node_id") == "discover"]
+    assert len(plans) == 3, "one search plan and two claim attempts: the plan is reused on the retry"
     assert "invented sentence" not in brief_of(r)
 
 
@@ -390,7 +395,7 @@ async def test_hostile_replies_are_repaired_when_the_model_then_complies(tmp_pat
     model = hostile({"discover": reversed_claim, "challenge": silent_challenge, "synthesize": hide_adverse}, times=1)
     r = await run_workflow(PACK, {"question": REVENUE_Q}, runs_root=tmp_path, provider=MockProvider(model))
     assert r.status == "ACCEPTED", r.reason
-    assert {k: v["attempts"] for k, v in r.nodes.items()} == {"discover": 2, "challenge": 2, "synthesize": 2}
+    assert {k: v["attempts"] for k, v in r.nodes.items()} == {"discover": 2, "challenge": 2, "review": 1, "synthesize": 2}
     assert {"TITLE_UNSUPPORTED", "CONTRADICTION_UNADDRESSED"} <= defect_codes(r.run_dir, "synthesize")
     brief = brief_of(r)
     assert "$900" not in brief and "undisputed" not in brief and "C99" not in brief
@@ -531,7 +536,8 @@ async def test_edited_worker_code_is_what_runs_next_in_the_same_process(tmp_path
     common.write_text(common.read_text().replace("You are an evidence analyst", "RULES v2: you are an evidence analyst"))
     seen.clear()
     r2 = await run_workflow(pack, {"question": REVENUE_Q}, runs_root=tmp_path / "runs", provider=MockProvider(spy))
-    assert r2.status == "ACCEPTED" and seen and all(s.startswith("RULES v2") for s in seen)
+    analyst = [s for s in seen if not s.startswith("You plan searches")]
+    assert r2.status == "ACCEPTED" and analyst and all(s.startswith("RULES v2") for s in analyst)
     manifest = json.loads((r2.run_dir / "state.json").read_text())["manifest"]
     assert manifest["workers/common.py"] == hashlib.sha256(common.read_bytes()).hexdigest()
 
@@ -551,7 +557,9 @@ def test_contract_declarations_are_backed_by_checks():
         found = set(re.findall(r"\b[A-Z][A-Z_]{4,}\b", line))
         assert found, f"definition_of_done line names no defect code: {line}"
         named |= found
-    assert named <= set(gate.DEFECT_CODES), named - set(gate.DEFECT_CODES)
+    review_gate = sys.modules[resolve_callable("evals/verify_review.py:gate", PACK).__module__]
+    known = set(gate.DEFECT_CODES) | set(review_gate.DEFECT_CODES)
+    assert named <= known, named - known
     pre_stop = contract.gates[HookEvent.PRE_STOP]
     assert any(g.target == "required_outputs_exist" and g.config.get("use_contract_outputs") and g.matcher == "^synthesize$"
                for g in pre_stop), "contract.required_outputs must be checked on the final node"
@@ -561,7 +569,8 @@ def test_contract_declarations_are_backed_by_checks():
     assert ("no_secrets", "^write_file$") in writes[HookEvent.PRE_TOOL_USE]
     assert ("max_file_size", "^write_file$") in writes[HookEvent.POST_TOOL_USE]
     assert {o.path for o in contract.required_outputs} == {"brief.md", "evidence.json"}
-    assert contract.allowed_tools == ["search_corpus", "read_file", "write_file", "list_dir"]
+    assert contract.allowed_tools == ["search_passages", "read_passage", "corpus_outline", "search_corpus", "read_file",
+                                      "write_file", "list_dir", "note_decision", "recall", "remember", "memory_feedback"]
     assert all(a.startswith("write:") for a in contract.forbidden_actions), "only declarations with an effect"
     assert {"mock.py", "corpus/**", "evals/**", "workers/**"} <= set(contract.immutable_paths)
     for node in ("discover", "challenge", "synthesize"):
@@ -613,7 +622,7 @@ async def test_crash_resume_is_idempotent(tmp_path):
 
     r = await resume_run("r1", runs_root=tmp_path, provider=MockProvider(responder))
     assert r.status == "ACCEPTED", r.reason
-    assert sorted(r.reused) == ["challenge", "discover"] and r.executed == ["synthesize"]
+    assert sorted(r.reused) == ["challenge", "discover", "review"] and r.executed == ["synthesize"]
     assert calls["evidence"] == evidence_calls, "finished nodes must not call the model again"
     assert verify_trace(r.run_dir / "trace.jsonl")[0]
 
@@ -626,7 +635,7 @@ async def test_selective_invalidation_and_early_cutoff(tmp_path):
     assert r.status == "ACCEPTED"
     # force one branch: it re-runs, yields identical output, so nothing downstream is invalidated
     r2 = await resume_run("r1", runs_root=tmp_path, force={"discover"})
-    assert r2.executed == ["discover"] and sorted(r2.reused) == ["challenge", "synthesize"]
+    assert r2.executed == ["discover"] and sorted(r2.reused) == ["challenge", "review", "synthesize"]
     # audience is read only by synthesize (input_keys): the evidence branches are reused
     r3 = await run_workflow(PACK, {"question": REVENUE_Q, "audience": "the audit committee"},
                             runs_root=tmp_path, run_id="r1", resume=True)

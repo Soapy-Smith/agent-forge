@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fnmatch
 import hashlib
 import inspect
@@ -55,6 +56,7 @@ from agent_forge.runtime.contracts import (
     match_path_glob,
     verify_manifest,
 )
+from agent_forge.runtime.corpus import CorpusIndex
 from agent_forge.runtime.types import (
     Budget,
     BudgetExceeded,
@@ -73,6 +75,18 @@ from agent_forge.runtime.types import (
 __all__ = ["Harness", "NodeHarness", "Tool", "ToolError", "register_builtin_tools"]
 
 _PREFIX_RE = re.compile(r"^([a-z][a-z0-9_]*):(.*)$", re.DOTALL)
+
+
+_CALL: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("agent_forge_tool_call", default=None)
+
+
+def current_call() -> dict[str, Any]:
+    """Who is calling the tool that is executing right now: {node_id, attempt, run_id, tool}.
+
+    Lets a tool attribute what it records (a decision, a memory proposal) to the node and attempt
+    that made the call, without the worker being able to claim to be another node.
+    """
+    return dict(_CALL.get() or {})
 
 
 class ToolError(Exception):
@@ -396,7 +410,11 @@ class Harness:
         # 5. execute (a writing tool's target is snapshotted so a PostToolUse refusal can undo the write)
         undo = self._snapshot_target(tool, args)
         try:
-            output = await asyncio.wait_for(self._execute(tool, args), timeout=tool.timeout_s or self.policy.tool_timeout_s)
+            token = _CALL.set({"node_id": node_id, "attempt": attempt, "run_id": self.run_id, "tool": name})
+            try:
+                output = await asyncio.wait_for(self._execute(tool, args), timeout=tool.timeout_s or self.policy.tool_timeout_s)
+            finally:
+                _CALL.reset(token)
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, ToolError):
                 code, message, remediation, decision, location = exc.code, exc.message, exc.remediation, exc.decision, exc.location
@@ -691,6 +709,53 @@ def register_builtin_tools(harness: Harness, *, corpus_dir: Path | None = None) 
             _search_corpus, corpus, args["query"], int(args.get("max_results") or 5), int(args.get("excerpt_chars") or 600)
         )
 
+    index = CorpusIndex(corpus)
+
+    def _need_corpus() -> None:
+        if not corpus.is_dir():
+            raise ToolError("CORPUS_MISSING", "this workflow has no corpus directory",
+                            "No local corpus is available; state the gap instead of inventing sources.", decision="deny")
+
+    def _rel(path: str) -> str:
+        rel = path.split(":", 1)[1] if path.startswith("corpus:") else path
+        rel = rel.split("#", 1)[0]
+        if rel not in index.refresh().documents:
+            raise ToolError("PASSAGE_NOT_FOUND", f"'{path}' is not a document of the corpus",
+                            "Use corpus_outline or search_passages to get a valid path.", location=path)
+        return rel
+
+    def search_passages(args: dict[str, Any]) -> list[dict[str, Any]]:
+        _need_corpus()
+        hits = index.search(args["query"], limit=int(args.get("max_results") or 8),
+                            max_per_document=int(args.get("max_per_document") or 3))
+        return [p.public(score) for p, score in hits]
+
+    def read_passage(args: dict[str, Any]) -> dict[str, Any]:
+        _need_corpus()
+        if args.get("passage_id"):
+            target = index.get(str(args["passage_id"]).removeprefix("corpus:"))
+            if target is None:
+                raise ToolError("PASSAGE_NOT_FOUND", f"no passage '{args['passage_id']}'",
+                                "Use a passage_id returned by search_passages.", location=str(args["passage_id"]))
+            around = max(0, min(int(args.get("neighbours") or 0), 3))
+            doc = [p for p in index.passages if p.path == target.path]
+            lo, hi = max(0, target.index - around), min(len(doc) - 1, target.index + around)
+            out = index.read(target.path, doc[lo].start, doc[hi].end)
+            out["passage_ids"] = [p.passage_id for p in doc[lo:hi + 1]]
+            return out
+        if "path" not in args or "start" not in args or "end" not in args:
+            raise ToolError("TOOL_ARGS_INVALID", "give passage_id, or path with start and end",
+                            "Pass {passage_id} or {path, start, end}.")
+        start, end = int(args["start"]), int(args["end"])
+        if end <= start or end - start > 6000:
+            raise ToolError("TOOL_ARGS_INVALID", "the range must be 1 to 6000 characters long",
+                            "Read a smaller range.", location=str(args["path"]))
+        return index.read(_rel(str(args["path"])), start, end)
+
+    def corpus_outline(args: dict[str, Any]) -> dict[str, Any]:
+        _need_corpus()
+        return index.outline()
+
     def check_url(url: str) -> str:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https"):
@@ -774,6 +839,26 @@ def register_builtin_tools(harness: Harness, *, corpus_dir: Path | None = None) 
         _obj({"query": {"type": "string", "minLength": 1}, "max_results": {"type": "integer", "minimum": 1, "maximum": 50},
               "excerpt_chars": {"type": "integer", "minimum": 50, "maximum": 5000}}, ["query"]),
         search_corpus))
+    harness.register(Tool(
+        "search_passages",
+        "Ranked passage search (BM25) over the read-only corpus. Returns passages, not whole documents: each has a "
+        "stable passage_id, its document path, character offsets and verbatim text that can be quoted.",
+        _obj({"query": {"type": "string", "minLength": 1}, "max_results": {"type": "integer", "minimum": 1, "maximum": 40},
+              "max_per_document": {"type": "integer", "minimum": 1, "maximum": 20}}, ["query"]),
+        search_passages))
+    harness.register(Tool(
+        "read_passage",
+        "Read corpus text verbatim by address: a passage_id (optionally with up to 3 neighbouring passages on each "
+        "side), or a document path with start and end character offsets (widened to whole sentences).",
+        _obj({"passage_id": {"type": "string"}, "neighbours": {"type": "integer", "minimum": 0, "maximum": 3},
+              "path": {"type": "string"}, "start": {"type": "integer", "minimum": 0},
+              "end": {"type": "integer", "minimum": 1}}, []),
+        read_passage))
+    harness.register(Tool(
+        "corpus_outline",
+        "List the corpus documents with their titles, headings and passage counts.",
+        _obj({}, []),
+        corpus_outline))
     harness.register(Tool(
         "fetch_url",
         "HTTP GET a public http(s) URL on an allowlisted host and return its text (size-capped).",

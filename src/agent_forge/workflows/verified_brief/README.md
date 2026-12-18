@@ -32,6 +32,50 @@ files in it are documentation and are never evidence. `corpus/` here is fictiona
 (see `corpus/README.md`); it contains a deliberate contradiction on FY2025 revenue and has no
 coverage of some topics, so both the adversarial path and the missing-evidence path are real.
 
+## How evidence is retrieved
+
+1. The worker reads the corpus outline (document titles and headings) and asks the model for up
+   to five extra search queries, on top of the question itself.
+2. Every query runs a ranked passage search. Results are fused across queries and capped per
+   document, so one long document cannot crowd out the rest, and at 12 passages per branch.
+3. Each passage is a verbatim slice of its file with a stable address. The retrieved set is
+   written to `evidence/<branch>.retrieval.json`; a repair attempt reads it back and does not
+   search again.
+4. `evidence/<branch>.coverage.json` records how many passages exist per document and how many
+   reached the model, and names documents that were never retrieved. The approval package shows
+   it. A brief can only be as good as what was retrieved; this makes the blind spots visible.
+
+Use `agent-forge run verified_brief --source file.pdf ...` to convert documents on the way in.
+Tables in PDFs often extract as run-together text; a sentence fused to a table cell cannot be
+quoted as a whole sentence, so the gate will ask for a different quote.
+
+## What carries over between runs
+
+After an accepted run, the searches whose passages were actually cited are stored as lessons tied to
+this exact set of documents. A later run on the same documents adds up to three of them to its
+search plan; `evidence/<branch>.retrieval.json` shows which (`remembered`, `memory_ids`). Claims are
+never remembered, only searches, so nothing skips the quote check. Inside a run, a repair request
+lists the quotes the gate already rejected. Details: `docs/MEMORY.md`.
+
+## The fidelity review
+
+Between the evidence branches and the brief sits a `review` node. It sees only pairs of claim and
+quote, for the claims that shorten their quote, and answers one question per pair: does the claim
+still say what the quote says? A "distorts" verdict must name the left-out words; the review gate
+checks them against the quote, and it refuses a review that waves through a claim which dropped a
+listed qualifying word. The claim then goes back to the branch that wrote it, whose gate does not
+pass the rework until the words are restored. One rework round is allowed. Details and limits:
+`docs/TEAM.md`.
+
+## Measuring the pack
+
+`agent-forge eval verified_brief` runs `eval_suite/suite.yaml`: eleven cases, each labelled with
+whether ACCEPTED is the right way for it to end. Four depend only on the question and corpus
+(contradictory sources, a single fact, missing evidence, a corpus with an injected instruction)
+and can be run under any model profile. Seven script a misbehaving model (`eval_suite/responders.py`:
+fabricated quotes, a claim that says more than its quote, hidden counter-evidence, a triumphant
+synthesis, malformed JSON) and run under the mock profile only.
+
 ## What the gate enforces
 
 `evals/verify_claims.py` is pure Python: no model call, no network. It trusts neither the

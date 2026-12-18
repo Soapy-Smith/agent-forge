@@ -1,0 +1,61 @@
+# code_change - the definition of done for a small, tested code change delivered as a patch.
+# The model only proposes file contents. It never chooses a command, never runs anything, and the
+# repository it works on is never modified: the result is change.patch plus a report for a human.
+name: code_change
+version: 0.1.0
+description: >
+  Make a small change to a repository so that a stated task is done and the repository's own check
+  (its tests) passes. The change is applied to a throwaway, sandboxed copy and tested there; existing
+  tests and build configuration may not be touched; a reviewer that sees only the task and the patch
+  can send the change back. The gates prove that the patch applies, stays inside the allowed files
+  and passes the check. They cannot prove that a change which passes the tests is a good change:
+  that is what the review and the required human approval are for.
+
+inputs:
+  task:  {type: string, required: true, description: What the change must achieve.}
+  repo:  {type: string, required: false, default: "", description: Path of the repository root. Empty = the pack's demo repository.}
+  check: {type: string, required: false, default: "python -m pytest -q -p no:cacheprovider", description: The command that must pass. Fixed by whoever starts the run; the model never sees a way to change it.}
+  check_timeout_s:    {type: integer, required: false, default: 120, description: Wall-clock limit for one run of the check.}
+  max_changed_lines:  {type: integer, required: false, default: 400, description: Added plus removed lines the change may have.}
+  allow_test_changes: {type: boolean, required: false, default: false, description: Allow the change to edit or delete existing tests.}
+  sandbox: {type: string, required: false, default: auto, description: "auto = isolate as far as this machine can and report it; strict = refuse to run the check without network isolation."}
+
+required_outputs:
+  - {name: patch,  path: change.patch, description: The proposed change as a unified diff against the repository.}
+  - {name: report, path: report.md,    description: What changed, the check before and after, and how the check was isolated.}
+
+# Workers write four small files. No tool reads the repository on the model's behalf, none runs a command.
+allowed_tools: [write_file, read_file]
+forbidden_actions:
+  - "tool:fetch_url"
+  - "network:*"
+
+max_attempts: 3
+tool_budget: 30
+cost_cap_usd: 2.00
+timeout_s: 1800
+
+immutable_paths: [contract.yaml, workflow.yaml, "evals/**", "workers/**", mock.py, "sample_repo/**"]
+
+gates:
+  PreToolUse:
+    - {name: no_secrets_in_writes, type: builtin, target: no_secrets, matcher: "^write_file$"}
+  PreStop:
+    - {name: baseline_recorded, type: python, target: "evals/verify_change.py:prepared", matcher: "^prepare$"}
+    - {name: verify_change,     type: python, target: "evals/verify_change.py:change",   matcher: "^implement$"}
+    - {name: verify_review,     type: python, target: "evals/verify_change.py:review",   matcher: "^review$"}
+    - {name: verify_package,    type: python, target: "evals/verify_change.py:packaged", matcher: "^package$"}
+    - {name: outputs_exist, type: builtin, target: required_outputs_exist, matcher: "^package$", config: {use_contract_outputs: true}}
+
+definition_of_done:
+  - "The patch is built and tested against one unchanged state of the repository (SOURCE_CHANGED, SOURCE_UNAVAILABLE)."
+  - "Every changed path is inside the repository; build and test configuration is untouched; no existing test is edited or deleted (PATH_INVALID, PROTECTED_PATH, TEST_MODIFIED, DUPLICATE_PATH)."
+  - "The change is not empty, parses, stays within the size limit and does not detect that it runs under a test (NO_CHANGE, SYNTAX_ERROR, DIFF_TOO_LARGE, FILE_TOO_LARGE, TEST_DETECTION)."
+  - "change.patch is exactly the diff of the accepted change set (PATCH_MISMATCH, ARTIFACT_MISMATCH, REPORT_INVALID)."
+  - "The repository's check passes on a sandboxed copy with the change applied (CHECK_FAILED, CHECK_TIMEOUT, SANDBOX_UNAVAILABLE)."
+  - "A reviewer that saw only the task and the patch raised no blocking finding, and every finding it raised quotes a line of the patch (FINDING_NOT_GROUNDED, REVIEW_FINDING_UNRESOLVED)."
+
+# A code change is never final without a person: the run ends AWAITING_APPROVAL.
+approval:
+  required: true
+  high_consequence_tools: []

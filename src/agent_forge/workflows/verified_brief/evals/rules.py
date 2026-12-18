@@ -60,6 +60,13 @@ _NEGATIONS = frozenset(["no", "not", "never", "none", "nothing", "neither", "nor
 _CUES = frozenset(
     ["restated", "overstated", "understated", "unaudited", "preliminary", "excludes", "excluding", "excluded", "dispute", "disputed", "risk", "risks", "declined", "decline", "delay", "delayed", "shortfall", "however", "concern", "concerns", "correction", "corrected", "warning", "qualified", "unresolved", "failure", "failed", "loss", "losses", "complaint", "lower"]
 )
+# Words that limit or weaken a statement. A claim that keeps a sentence but leaves one of these out says
+# more than its quote does, so the fidelity reviewer must flag it (the floor under the model's judgement).
+QUALIFIERS = _CUES | frozenset(
+    ["approximately", "roughly", "nearly", "almost", "estimated", "estimate", "expected", "projected", "forecast",
+     "may", "might", "could", "pending", "unless", "provisional", "provisionally", "draft", "alleged", "allegedly",
+     "reportedly", "partially", "partly", "contingent", "except", "subject", "tentative", "tentatively", "interim"]
+)
 _UNITS = frozenset(["million", "billion", "thousand", "percent", "usd", "eur", "gbp"])
 # Words a title may use besides the words of the question.
 TITLE_VOCAB = frozenset(["verified", "brief", "evidence", "insufficient", "summary", "answer", "answers", "question", "report", "findings", "on"])
@@ -161,6 +168,21 @@ def exceeds(text: Any, quote: Any) -> list[str]:
     if not novel and not _is_subsequence(content_words(text), quote_words):
         reasons.append("the words of the quote are used in a different order")
     return reasons
+
+
+def is_shortened(text: Any, quote: Any) -> bool:
+    """True when a claim's text is not simply its quote."""
+    return normalise(text) != normalise(quote)
+
+
+def dropped_qualifiers(text: Any, quote: Any) -> list[str]:
+    """Qualifying words of the quote (as written there) that the claim text leaves out."""
+    kept = {w.casefold() for w in words(text)}
+    out: list[str] = []
+    for w in words(quote):
+        if w.casefold() in QUALIFIERS and w.casefold() not in kept and w not in out:
+            out.append(w)
+    return out
 
 
 # --------------------------------------------------------------------------- #

@@ -3,7 +3,7 @@
     agent-forge run verified_brief --input question="..."
     agent-forge inspect <run_id> / resume <run_id> / approve <run_id> --reviewer NAME
 
-Exit codes: 0 = ACCEPTED / AWAITING_APPROVAL, 2 = BLOCKED, 3 = EXHAUSTED, 4 = FAILED,
+Exit codes: 0 = ACCEPTED / AWAITING_APPROVAL, 2 = BLOCKED, 3 = EXHAUSTED, 4 = FAILED, 7 = AWAITING_CHECKPOINT,
 1 = usage or configuration error (bad arguments, invalid contract, unknown run, refused
 resume or approval...), 130 = interrupted (Ctrl-C; the run can be resumed).
 """
@@ -21,6 +21,7 @@ import shlex
 import shutil
 import sys
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,11 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
-from agent_forge.runtime import audit
+from agent_forge.runtime import audit, evalsuite, learn, team
+from agent_forge.runtime import factory as factory_mod
+from agent_forge.runtime import host as host_mode
+from agent_forge.runtime import ingest as ingest_mod
+from agent_forge.runtime import memory as memory_mod
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -49,16 +54,23 @@ from agent_forge.runtime.state import RunStore, new_run_id, read_trace
 from agent_forge.runtime.types import Contract, HookEvent, WorkflowSpec
 
 EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
+EXIT_EVAL_FAILED = 6  # `eval`: a case ended the wrong way, or the suite regressed against the baseline
+EXIT_AWAITING_MODEL = 5  # host mode: the run is paused until the host assistant answers its requests
+EXIT_AWAITING_CHECKPOINT = 7  # the run is paused until a human decides on a checkpoint
+EXIT_LINE_STOPPED = 8  # a factory line stopped itself and waits for a person
 STATUS_EXIT = {
     "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
     "BLOCKED": EXIT_BLOCKED, "EXHAUSTED": EXIT_EXHAUSTED, "FAILED": EXIT_FAILED, "REJECTED": EXIT_FAILED,
+    "AWAITING_MODEL": EXIT_AWAITING_MODEL, "AWAITING_CHECKPOINT": EXIT_AWAITING_CHECKPOINT,
 }
 STATUS_STYLE = {
     "ACCEPTED": "green", "APPROVED": "bold green", "AWAITING_APPROVAL": "yellow", "RUNNING": "cyan",
+    "AWAITING_MODEL": "yellow", "AWAITING_CHECKPOINT": "yellow", "CHANGES_REQUESTED": "yellow",
     "BLOCKED": "red", "EXHAUSTED": "red", "FAILED": "bold red", "REJECTED": "bold red", "SKIPPED": "dim",
     "INTERRUPTED": "yellow",
 }
-BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "fetch_url"}
+BUILTIN_TOOL_NAMES = {"read_file", "write_file", "list_dir", "search_corpus", "search_passages", "read_passage",
+                      "corpus_outline", "fetch_url", "note_decision", "recall", "remember", "memory_feedback"}
 # Standard key variable per LiteLLM vendor prefix, used only to report "set / not set".
 VENDOR_KEY_ENV = {
     "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
@@ -409,6 +421,10 @@ def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
         out.print(f"output {name}: {path}" + ("" if exists else "  [red](missing)[/]"), soft_wrap=True)
     if result.approval_package:
         out.print(f"approval package: {result.approval_package}", soft_wrap=True)
+    for req in result.pending:
+        why = "  [red](last answer did not fit the schema)[/]" if req.get("validation_error") else ""
+        out.print(f"request {req['request_id']}: {result.run_dir / 'host' / 'requests' / (req['request_id'] + '.json')}{why}",
+                  soft_wrap=True)
     for hint in _next_steps(result.status, result.run_id):
         out.print(f"[dim]next:[/] {hint}", soft_wrap=True)
     key = next((p for _, p, exists in arts if exists), None)
@@ -419,6 +435,12 @@ def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
 def _next_steps(status: str, run_id: str) -> list[str]:
     if status == "AWAITING_APPROVAL":
         return [f"review the approval package, then: agent-forge approve {run_id} --reviewer <name>  (or --reject)"]
+    if status == "AWAITING_CHECKPOINT":
+        return ["the run is paused at a checkpoint: read the top of the approval package, then:",
+                f"agent-forge checkpoint {run_id} --reviewer <name>   (the run continues; --reject ends it)"]
+    if status == "AWAITING_MODEL":
+        return ["read each request file (messages + json_schema) and write the JSON answer to a file, then:",
+                f"agent-forge answer {run_id} <request_id> <answer.json>   (the run continues once every request is answered)"]
     if status in ("BLOCKED", "EXHAUSTED", "FAILED"):
         return [f"agent-forge inspect {run_id}    (per-node defects and the trace summary)",
                 f"agent-forge resume {run_id}     (retry the unfinished nodes; accepted ones are reused)",
@@ -454,11 +476,20 @@ def run(
     models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
     policy: Path = typer.Option(None, "--policy", help="Path to policy.yaml."),
     corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Read-only corpus for search_corpus [<pack>/corpus]."),
+    source: list[Path] = typer.Option(
+        None, "--source", metavar="FILE_OR_DIR",
+        help="Document(s) to use as the corpus (PDF, DOCX, HTML, Markdown, text); repeatable. They are converted "
+             "with `agent-forge ingest` into <runs>/_corpora/<run-id>/. Not together with --corpus-dir."),
     approve_tool: list[str] = typer.Option(None, "--approve-tool", metavar="NAME",
                                            help="Pre-approve a tool that policy holds for a human; repeatable."),
     force: list[str] = typer.Option(None, "--force", metavar="NODE", help="Re-run this node even if reusable."),
     tool_budget: int = typer.Option(None, "--tool-budget", min=0,
                                     help="Tool-call budget for this run instead of the contract's."),
+    no_memory: bool = typer.Option(False, "--no-memory", help="Run without the cross-run memory store."),
+    host: bool = typer.Option(
+        False, "--host",
+        help="Host mode: no API. Each model call pauses the run with a request file that the assistant "
+             "driving agent-forge answers (`agent-forge answer`). Gates and budgets are unchanged."),
     as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON (no progress output)."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
 ) -> None:
@@ -478,6 +509,16 @@ def run(
     # validate before a run directory is created, so a typo does not leave an empty run behind
     validate_inputs(contract, inputs)
     load_models_config(models).active_profile_name(profile)
+    if source:
+        if corpus_dir is not None:
+            raise CliError("use either --source or --corpus-dir, not both")
+        corpus_dir = root / "_corpora" / run_id
+        try:
+            reports = ingest_mod.ingest(list(source), corpus_dir)
+        except ingest_mod.IngestError as exc:
+            raise CliError(str(exc)) from None
+        if not as_json:
+            _print_ingest(reports, corpus_dir)
     _STATE["run_id"] = run_id
     if not as_json:
         err.print(f"[bold]{contract.name}[/] v{contract.version}  run {run_id}")
@@ -485,7 +526,8 @@ def run(
         lambda: engine.run_workflow(
             workflow_dir, inputs, runs_root=root, run_id=run_id, models_path=models, policy_path=policy,
             profile=profile, approved_tools=list(approve_tool or []), corpus_dir=corpus_dir,
-            force=set(force) if force else None, tool_budget=tool_budget,
+            force=set(force) if force else None, tool_budget=tool_budget, host=host or None,
+            use_memory=not no_memory,
         ),
         root / run_id / "trace.jsonl", progress=not (as_json or quiet),
     )
@@ -550,6 +592,311 @@ def _finish(result: engine.RunResult, contract: Contract | None, as_json: bool) 
     else:
         _render_result(result, contract)
     _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+# --------------------------------------------------------------------------- #
+# memory
+# --------------------------------------------------------------------------- #
+
+memory_app = typer.Typer(help="Inspect and manage the cross-run memory store.", no_args_is_help=True)
+app.add_typer(memory_app, name="memory")
+
+
+def _memory_store(runs_root: Path | None, memory_root: Path | None) -> memory_mod.MemoryStore:
+    return memory_mod.MemoryStore(memory_root or memory_mod.default_memory_root(_runs_root(runs_root)))
+
+
+_MEM_ROOT = typer.Option(None, "--memory-root", help="Memory directory [$AGENT_FORGE_MEMORY or <runs>/_memory].")
+_MEM_RUNS = typer.Option(None, "--runs-root", help="Runs directory the memory belongs to.")
+
+
+@memory_app.command("list")
+@_guard
+def memory_list(
+    scope: str = typer.Option(None, "--scope", help="Only this scope, e.g. global, workflow:verified_brief, corpus:<id>."),
+    include_all: bool = typer.Option(False, "--all", help="Also show expired and retired entries."),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """List memory entries: what is remembered, where it applies, where it came from, when it expires."""
+    store = _memory_store(runs_root, memory_root)
+    entries = store.list([scope] if scope else None, include_inactive=include_all)
+    if as_json:
+        _json_out({"store": str(store.root), "entries": entries})
+        return
+    if not entries:
+        out.print(f"no memory entries in {store.root}", soft_wrap=True)
+        return
+    table = Table(box=None, pad_edge=False)
+    for col in ("id", "scope", "kind", "status", "from run", "expires", "recalled", "helped", "no effect", "text"):
+        table.add_column(col, overflow="fold")
+    for e in entries:
+        status = e.get("status") if e.get("usable") else (e.get("unusable_because") or e.get("status"))
+        stats = e.get("stats") or {}
+        table.add_row(e["id"], e["scope"], e["kind"], str(status), str((e.get("origin") or {}).get("run_id")),
+                      str(e.get("expires_at") or "never")[:10], str(e.get("uses") or 0), str(stats.get("helped", "-")),
+                      str(stats.get("no_effect", "-")), escape(e["text"][:140]))
+    out.print(table)
+
+
+@memory_app.command("show")
+@_guard
+def memory_show(
+    entry_id: str = typer.Argument(..., metavar="ID"),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+) -> None:
+    """Show one entry in full, including its origin (run, node, workspace commit) and validity conditions."""
+    store = _memory_store(runs_root, memory_root)
+    found = next((e for e in store.list(include_inactive=True) if e["id"] == entry_id), None)
+    if found is None:
+        raise CliError(f"no memory entry {entry_id!r} in {store.root}")
+    _json_out(found)
+
+
+@memory_app.command("retire")
+@_guard
+def memory_retire(
+    entry_id: str = typer.Argument(..., metavar="ID"),
+    reason: str = typer.Option(..., "--reason", help="Why this entry should no longer be used."),
+    runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT,
+) -> None:
+    """Stop using an entry. It stays on file, marked retired with the reason."""
+    store = _memory_store(runs_root, memory_root)
+    if store.retire(entry_id, reason) is None:
+        raise CliError(f"no memory entry {entry_id!r} in {store.root}")
+    out.print(f"retired {entry_id}")
+
+
+@memory_app.command("prune")
+@_guard
+def memory_prune(runs_root: Path = _MEM_RUNS, memory_root: Path = _MEM_ROOT) -> None:
+    """Mark entries that are past their expiry date as expired."""
+    expired = _memory_store(runs_root, memory_root).prune()
+    out.print(f"expired {len(expired)} entr{'y' if len(expired) == 1 else 'ies'}" + (": " + ", ".join(expired) if expired else ""))
+
+
+# --------------------------------------------------------------------------- #
+# eval
+# --------------------------------------------------------------------------- #
+
+_OUTCOME_STYLE = {"true_accept": "green", "true_reject": "green", "false_accept": "bold red", "false_reject": "red",
+                  "expectation_failed": "red", "error": "bold red", "skipped": "dim"}
+
+
+def _fmt_metric(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:,.0f}" if abs(value) >= 100 else (f"{value:.4f}".rstrip("0").rstrip(".") if value else "0")
+    return str(value)
+
+
+@app.command("eval")
+@_guard
+def eval_cmd(
+    target: str = typer.Argument(..., metavar="SUITE_OR_WORKFLOW",
+                                 help="A suite.yaml, or a workflow that ships eval_suite/suite.yaml."),
+    profile: str = typer.Option(None, "--profile", help="Model profile to evaluate [$AGENT_FORGE_PROFILE]."),
+    models: Path = typer.Option(None, "--models", help="Path to models.yaml."),
+    case: list[str] = typer.Option(None, "--case", metavar="ID", help="Run only this case; repeatable."),
+    out_dir: Path = typer.Option(None, "--out", "-o", help="Directory for report.json and the case runs [eval_reports/<suite>-<time>]."),
+    baseline: Path = typer.Option(None, "--baseline", help="An earlier report.json to compare against."),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as JSON."),
+) -> None:
+    """Run an evaluation suite and report accepted results, false accepts and rejects, repairs and cost.
+
+    Each case is a full run through the same gates. A case is labelled with whether ACCEPTED is the
+    right way for it to end, so the report separates a gate that lets bad work through (false accept)
+    from one that blocks good work (false reject). Cost is reported per correctly accepted result.
+    Exit code 0 only when every case ended the way it should and nothing regressed against --baseline."""
+    try:
+        suite_path = evalsuite.find_suite(target)
+        if out_dir is None:
+            out_dir = Path("eval_reports") / f"{suite_path.parent.parent.name}-{new_run_id()}"
+        if (out_dir / "report.json").exists():
+            raise CliError(f"{out_dir} already holds a report; choose another --out")
+        report = asyncio.run(evalsuite.run_suite(suite_path, out_dir=out_dir, profile=profile, models_path=models,
+                                                 only=list(case) if case else None))
+        diff = None
+        if baseline is not None:
+            try:
+                diff = evalsuite.compare(report, json.loads(baseline.read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError) as exc:
+                raise CliError(f"cannot read baseline {baseline}: {exc}") from None
+            report["comparison"] = diff
+            (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except evalsuite.SuiteError as exc:
+        raise CliError(str(exc)) from None
+    summary = report["summary"]
+    failed = summary["correct"] != summary["ran"] or summary["errors"] or bool(diff and diff["regressed"])
+    if as_json:
+        _json_out(report)
+        _exit(EXIT_EVAL_FAILED if failed else EXIT_OK)
+    con = out
+    con.print(f"[bold]{report['suite']}[/]   profile {report['profile']}   worker model {report['worker_model']}")
+    problems: list[str] = []
+    table = Table(box=None, pad_edge=False)
+    for col in ("case", "label", "outcome", "tries", "cost"):
+        table.add_column(col, no_wrap=True)
+    for c in report["cases"]:
+        style = _OUTCOME_STYLE.get(c["outcome"], "")
+        notes = "; ".join([*c["failures"], *(c["defects"] if c["outcome"] not in ("true_reject", "true_accept") else []),
+                           c["note"]]).strip("; ")
+        table.add_row(c["id"], "accept" if c["should_accept"] else "stop",
+                      f"[{style}]{c['outcome']}[/]" if style else c["outcome"], str(c["attempts"]), f"${c['cost_usd']:.4f}")
+        if notes:
+            problems.append(f"{c['id']}: {notes[:300]}")
+    con.print(table)
+    for line in problems:
+        con.print(f"  [dim]{escape(line)}[/]", soft_wrap=True)
+    con.print()
+    rows = [
+        ("cases run", f"{summary['ran']} of {summary['cases']}" + (f" ({summary['skipped']} skipped)" if summary["skipped"] else "")),
+        ("ended the way they should", f"{summary['correct']} of {summary['ran']}"),
+        ("false accepts (bad work let through)", summary["false_accepts"]),
+        ("false rejects (good work blocked)", summary["false_rejects"]),
+        ("expectation failures", summary["expectation_failures"]),
+        ("good cases that needed a repair / recovered", f"{summary['good_needing_repair']} / {summary['repaired_then_accepted']}"),
+        ("cost per accepted result", "-" if summary["cost_per_accepted_usd"] is None else f"${summary['cost_per_accepted_usd']:.4f}"),
+        ("tokens per accepted result", _fmt_metric(summary["tokens_per_accepted"])),
+        ("tool calls per accepted result", _fmt_metric(summary["tool_calls_per_accepted"])),
+    ]
+    metrics = Table(box=None, pad_edge=False, show_header=False)
+    metrics.add_column("metric")
+    metrics.add_column("value")
+    for name, value in rows:
+        metrics.add_row(name, _fmt_metric(value) if not isinstance(value, str) else value)
+    con.print(metrics)
+    if diff is not None:
+        con.print()
+        con.print(f"[bold]against baseline[/] (profile {diff['baseline_profile']}):")
+        if not diff["deltas"] and not diff["changed_cases"]:
+            con.print("  no change")
+        for key, d in diff["deltas"].items():
+            mark = "[green]better[/]" if d["better"] else "[red]worse[/]"
+            con.print(f"  {key}: {_fmt_metric(d['was'])} -> {_fmt_metric(d['now'])}  {mark}")
+        for ch in diff["changed_cases"]:
+            con.print(f"  case {ch['id']}: {ch['was']} -> {ch['now']}")
+    con.print(f"[dim]report:[/] {out_dir / 'report.json'}", soft_wrap=True)
+    _exit(EXIT_EVAL_FAILED if failed else EXIT_OK)
+
+
+# --------------------------------------------------------------------------- #
+# ingest
+# --------------------------------------------------------------------------- #
+
+
+def _print_ingest(reports: list[dict[str, Any]], out_dir: Path) -> None:
+    table = Table(box=None, pad_edge=False)
+    for col in ("document", "pages", "paragraphs", "chars"):
+        table.add_column(col, overflow="fold")
+    for rep in reports:
+        table.add_row(Path(rep["output"]).name, str(rep["pages"]), str(rep["paragraphs"]), str(rep["chars"]))
+    err.print(table)
+    for rep in reports:
+        for warning in rep["warnings"]:
+            err.print(f"[yellow]warning[/] {Path(rep['source']).name}: {escape(warning)}", soft_wrap=True)
+    err.print(f"corpus: {out_dir}  ({len(reports)} document(s))", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def ingest(
+    sources: list[Path] = typer.Argument(..., metavar="FILE_OR_DIR...", help="PDF, DOCX, HTML, Markdown or text files, or directories of them."),
+    out: Path = typer.Option(..., "--out", "-o", help="Corpus directory to write the converted .md documents to."),
+    force: bool = typer.Option(False, "--force", help="Overwrite documents that already exist in --out."),
+    as_json: bool = typer.Option(False, "--json", help="Print the conversion report as JSON."),
+) -> None:
+    """Convert documents into a corpus that gates can check quotes against.
+
+    Removes page headers and footers, joins wrapped lines so sentences stay whole, and warns about
+    pages with no text layer (scans): their content is not in the corpus and cannot be quoted."""
+    try:
+        reports = ingest_mod.ingest(list(sources), out, force=force)
+    except ingest_mod.IngestError as exc:
+        raise CliError(str(exc)) from None
+    if as_json:
+        _json_out({"corpus": str(out), "documents": reports})
+    else:
+        _print_ingest(reports, out)
+        err.print(f"[dim]next:[/] agent-forge run <workflow> --corpus-dir {shlex.quote(str(out))} ...", soft_wrap=True)
+    if any(r["warnings"] for r in reports) and all(len(r["thin_pages"]) == r["pages"] for r in reports):
+        _exit(EXIT_ERROR)  # nothing usable was extracted from any document
+
+
+# --------------------------------------------------------------------------- #
+# host mode: pending / answer
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+@_guard
+def pending(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="A run started with --host."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the full requests (messages and schema) as JSON."),
+) -> None:
+    """Host mode: list the model requests a run is waiting on."""
+    store = _open_run(run_id, runs_root)
+    reqs = host_mode.pending_requests(store)
+    if as_json:
+        _json_out({"run_id": run_id, "status": store.load_state().get("status"), "pending": reqs})
+        return
+    if not reqs:
+        out.print(f"run {run_id} ({_status_text(store.load_state().get('status'))}) is not waiting on the host model")
+        return
+    for req in reqs:
+        out.print(f"[bold]{req['request_id']}[/]  node {req['node_id']}  role {req['role']}  attempt {req['attempt']}")
+        out.print(f"  request: {host_mode.request_path(store, req['request_id'])}", soft_wrap=True)
+        if req.get("validation_error"):
+            out.print(f"  [red]last answer rejected by the schema:[/] {escape(str(req['validation_error'])[:400])}")
+    out.print(f"[dim]next:[/] agent-forge answer {run_id} <request_id> <answer.json>", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def answer(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="A run waiting on the host model."),
+    request_id: str = typer.Argument(..., metavar="REQUEST_ID", help="e.g. discover.a1.c1 (see `agent-forge pending`)."),
+    answer_file: Path = typer.Argument(..., metavar="FILE", help="File holding the JSON answer ('-' reads stdin)."),
+    by: str = typer.Option("", "--by", help="Who answered (recorded in the trace), e.g. claude-code."),
+    no_resume: bool = typer.Option(False, "--no-resume", help="Only store the answer; do not continue the run."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
+) -> None:
+    """Host mode: submit the answer to one model request; continue the run when none is left.
+
+    The answer is checked against the request's JSON schema and then judged by the same gates as
+    any model output. A rejected answer comes back as the next request, with its defect list."""
+    store = _open_run(run_id, runs_root)
+    _STATE["run_id"] = run_id
+    raw = sys.stdin.read() if str(answer_file) == "-" else answer_file.read_text(encoding="utf-8")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"the answer is not valid JSON: {exc}") from None
+    try:
+        host_mode.submit_answer(store, request_id, value, answered_by=by)
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+    left = host_mode.pending_requests(store)
+    if left or no_resume:
+        waiting = ", ".join(r["request_id"] for r in left) or "none"
+        if as_json:
+            _json_out({"run_id": run_id, "stored": request_id, "still_pending": [r["request_id"] for r in left]})
+        else:
+            out.print(f"stored the answer to {request_id}; still waiting on: {waiting}")
+        _exit(EXIT_AWAITING_MODEL if left else EXIT_OK)
+    state = store.load_state()
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    if not as_json:
+        err.print(f"[bold]{state.get('workflow', '?')}[/]  all requests answered, continuing run {run_id}")
+    result = _execute(
+        lambda: engine.resume_run(run_id, runs_root=store.run_dir.parent, retry_blocked=False),
+        store.trace_path, progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
 
 
 # --------------------------------------------------------------------------- #
@@ -853,6 +1200,327 @@ def approve(
     for b in soft:
         out.print(f"[yellow]override:[/] {escape(b['message'])}", soft_wrap=True)
     out.print(f"decision record: {store.run_dir / 'decision.json'}", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def checkpoint(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="Run that is paused at a checkpoint."),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who is making the decision (recorded in the audit trail)."),
+    node: str = typer.Option(None, "--node", help="Which checkpoint, when several are waiting."),
+    reject: bool = typer.Option(False, "--reject", help="Reject: the run ends as REJECTED."),
+    note: str = typer.Option("", "--note", help="Free-text note stored with the decision."),
+    no_continue: bool = typer.Option(False, "--no-continue", help="Record the approval but do not continue the run now."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress output."),
+) -> None:
+    """Decide on a mid-run checkpoint (approve, or --reject). Deliberately CLI-only.
+
+    A workflow node marked `checkpoint: true` stops the run once its output passed the gates: nothing
+    that depends on it runs until a human approves that exact output. Approving continues the run;
+    rejecting ends it. This is not the final sign-off: a contract with approval.required still ends
+    in AWAITING_APPROVAL afterwards."""
+    store = _open_run(run_id, runs_root)
+    if not reviewer.strip():
+        raise CliError("--reviewer must not be empty")
+    decision = "rejected" if reject else "approved"
+    target, problems = audit.checkpoint_blockers(store, node, decision)
+    if problems or target is None:
+        raise CliError(f"refusing to record '{decision}' at a checkpoint of run {run_id}:\n"
+                       + "\n".join(f"  - {m}" for m in problems))
+    entry = team.record_checkpoint(store, target, decision, reviewer.strip(), note)
+    if reject:
+        from agent_forge.runtime.memory import settle_run_memory
+
+        settle_run_memory(store.run_dir, store.load_state(), "REJECTED", store.tracer)
+        store.stamp()
+        if as_json:
+            _json_out({"run_id": run_id, "status": "REJECTED", "checkpoint": entry})
+        else:
+            out.print(f"run {run_id}: checkpoint {target} {_status_text('REJECTED')} by {escape(reviewer.strip())}")
+        _exit(EXIT_FAILED)
+    store.stamp()
+    if no_continue:
+        if as_json:
+            _json_out({"run_id": run_id, "status": "AWAITING_CHECKPOINT", "checkpoint": entry})
+        else:
+            out.print(f"run {run_id}: checkpoint {target} approved by {escape(reviewer.strip())}; "
+                      f"continue with: agent-forge resume {run_id}")
+        return
+    state = store.load_state()
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    if not as_json:
+        err.print(f"[bold]{state.get('workflow', '?')}[/]  checkpoint {target} approved by "
+                  f"{escape(reviewer.strip())}, continuing run {run_id}")
+    result = _execute(
+        lambda: engine.resume_run(run_id, runs_root=store.run_dir.parent, retry_blocked=False),
+        store.trace_path, progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
+
+
+@app.command()
+@_guard
+def replay(
+    run_id: str = typer.Argument(None, metavar="[RUN_ID]", help="A run made in host mode. Omit with --all."),
+    every: bool = typer.Option(False, "--all", help="Replay every run under the runs root that has recorded answers."),
+    workflow: Path = typer.Option(None, "--workflow", help="Replay against this pack directory instead of the one the run used."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+) -> None:
+    """Feed a past run's recorded model answers to the workflow as it is now and compare the verdicts.
+
+    Use it before and after changing a gate: "same" means today's gates decide the recorded answers as
+    before, "stricter" / "looser" mean an answer that was accepted then is rejected now, or the reverse (the
+    defect codes show whether that is a fix or a regression), "diverged" means the runs took
+    different paths and cannot be compared. Replays are new
+    runs under <runs-root>/_replays with memory off; the original run is not touched. Exit code 6 if
+    any decision changed."""
+    root = _runs_root(runs_root)
+    if every == bool(run_id):
+        raise CliError("give a RUN_ID or --all (not both)")
+    if every:
+        sources = [d for d in sorted(root.iterdir()) if not d.name.startswith("_") and learn.replayable(d)] if root.is_dir() else []
+        if not sources:
+            raise CliError(f"no run under {root} has recorded model answers (only host-mode runs do)")
+    else:
+        sources = [_open_run(run_id, runs_root).run_dir]
+    results = []
+    for src in sources:
+        try:
+            results.append(asyncio.run(learn.replay_run(src, root / "_replays", workflow=workflow)))
+        except learn.LearnError as exc:
+            if not every:
+                raise CliError(str(exc)) from exc
+            results.append({"source_run": src.name, "verdict": "error", "error": str(exc)})
+    if as_json:
+        _json_out({"replays": results})
+    else:
+        table = Table(box=None, pad_edge=False)
+        for col in ("run", "then", "now", "verdict", "answers used", "detail"):
+            table.add_column(col, overflow="fold")
+        for r in results:
+            if r["verdict"] == "error":
+                table.add_row(r["source_run"], "-", "-", "error", "-", escape(r["error"]))
+                continue
+            detail = []
+            for c in r["attempt_changes"]:
+                detail.append(f"{c['node']} attempt {c['attempt']}: {c['then']} -> {c['now']}"
+                              + (f" ({', '.join(c['codes_now'] or c['codes_then'])})" if c["codes_now"] or c["codes_then"] else ""))
+            if r["diverged"] and not r["attempt_changes"]:
+                detail.append(f"stopped at {r['diverged']['at']}: {r['diverged']['why']}")
+            if r["new_defect_codes"]:
+                detail.append("new: " + ", ".join(r["new_defect_codes"]))
+            if r["gone_defect_codes"]:
+                detail.append("gone: " + ", ".join(r["gone_defect_codes"]))
+            if r["prompts_changed"]:
+                detail.append(f"{len(r['prompts_changed'])} prompt(s) differ")
+            table.add_row(r["source_run"], f"{r['original']['status']} (v{r['original']['workflow_version']})",
+                          f"{r['replay']['status']} (v{r['replay']['workflow_version']})", r["verdict"],
+                          f"{r['answers_used']} of {r['answers_recorded']}", escape("; ".join(detail) or "-"))
+        out.print(table)
+        counts = Counter(r["verdict"] for r in results)
+        out.print("  ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    if any(r["verdict"] not in ("same", "diverged", "error") for r in results):
+        _exit(EXIT_EVAL_FAILED)
+
+
+@app.command("learn")
+@_guard
+def learn_cmd(
+    workflow: str = typer.Option(None, "--workflow", help="Only runs of this workflow."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    memory_root: Path = typer.Option(None, "--memory-root", help="Memory store (default: <runs-root>/_memory)."),
+    out_file: Path = typer.Option(None, "--out", help="Also write the report as markdown to this file."),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as JSON."),
+) -> None:
+    """Report what past runs show: first-attempt pass rates, the defects behind repairs, review and memory effect.
+
+    Read-only. It changes no pack, gate or prompt; it tells you where to look."""
+    report = learn.learn_report(_runs_root(runs_root), workflow=workflow, memory_root=memory_root)
+    text = learn.render_report(report)
+    if out_file:
+        out_file.write_text(text, encoding="utf-8")
+    if as_json:
+        _json_out(report)
+    else:
+        out.print(text, markup=False, highlight=False)
+
+
+factory_app = typer.Typer(help="Run a queue of jobs unattended through gated workflows (a factory line).", no_args_is_help=True)
+app.add_typer(factory_app, name="factory")
+
+JOB_STYLE = {"passed": "green", "waiting": "yellow", "running": "cyan", "failed": "red", "skipped": "dim", "queued": "white"}
+
+
+def _line(path: Path) -> factory_mod.Line:
+    try:
+        return factory_mod.Line(path)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _print_board(board: dict[str, Any]) -> None:
+    table = Table(box=None, pad_edge=False)
+    for col in ("job", "workflow", "state", "run status", "cost", "detail"):
+        table.add_column(col, overflow="fold")
+    for r in board["jobs"]:
+        detail = f"waiting for {r['waiting_on']}" if r["state"] == "waiting" else (r["reason"] if r["state"] in ("failed", "skipped") else "")
+        if r["after"] and r["state"] == "queued":
+            detail = "after " + ", ".join(r["after"])
+        table.add_row(r["id"], str(r["workflow"]), f"[{JOB_STYLE.get(r['state'], 'white')}]{r['state']}[/]", str(r["status"] or "-"),
+                      f"${float(r['cost_usd'] or 0):.4f}", escape(detail[:120]))
+    out.print(f"[bold]{escape(board['line'])}[/]  {board['root']}", soft_wrap=True)
+    out.print(table)
+    out.print("  ".join(f"{k} {v}" for k, v in sorted(board["counts"].items())) + f"   cost ${board['cost_usd']:.4f}")
+    for name, c in (board.get("canary") or {}).items():
+        out.print(f"canary {escape(name)}: {c['status']}" + (f" ({c.get('cases')} cases, {c.get('false_accepts')} false accepts)" if "cases" in c else f" - {c.get('note', '')}"))
+    if board["stop"]:
+        out.print(f"[red]LINE STOPPED[/]: {escape(board['stop']['reason'])}")
+        out.print(f"next: agent-forge factory restart {board['root']} --reviewer <name>", soft_wrap=True)
+
+
+@factory_app.command("init")
+@_guard
+def factory_init(
+    path: Path = typer.Argument(..., help="Directory of the new line."),
+    workflow: str = typer.Option(None, "--workflow", help="Default workflow for its jobs."),
+    name: str = typer.Option(None, "--name", help="Name of the line (default: the directory name)."),
+) -> None:
+    """Create a factory line: a directory with line.yaml and an empty queue."""
+    try:
+        line = factory_mod.init_line(path, name=name, workflow=workflow)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"created line {line.root}\nadd jobs with: agent-forge factory add {line.root} <job-id> -i key=value", soft_wrap=True)
+
+
+@factory_app.command("add")
+@_guard
+def factory_add(
+    path: Path = typer.Argument(..., help="The line directory."),
+    job_id: str = typer.Argument(..., metavar="JOB_ID"),
+    workflow: str = typer.Option(None, "--workflow", help="Workflow of this job (default: the line's)."),
+    input_: list[str] = typer.Option(None, "--input", "-i", metavar="KEY=VALUE", help="Workflow input (repeatable)."),
+    corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Document folder for this job."),
+    after: list[str] = typer.Option(None, "--after", help="Run only after this job passed (repeatable)."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Put a job in the queue."""
+    inputs: dict[str, Any] = {}
+    for pair in input_ or []:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            raise CliError(f"--input needs KEY=VALUE, got {pair!r}")
+        try:
+            inputs[key.strip()] = json.loads(value)
+        except ValueError:
+            inputs[key.strip()] = value
+    try:
+        written = factory_mod.add_job(_line(path), job_id, workflow=workflow, inputs=inputs,
+                                      corpus_dir=str(corpus_dir.resolve()) if corpus_dir else None, after=list(after or []), note=note)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"queued {job_id}: {written}", soft_wrap=True)
+
+
+@factory_app.command("run")
+@_guard
+def factory_run(
+    path: Path = typer.Argument(..., help="The line directory."),
+    max_jobs: int = typer.Option(None, "--max-jobs", help="Start at most this many jobs, then return."),
+    host: bool = typer.Option(False, "--host", help="Host mode: jobs pause for the assistant's answers instead of calling an API."),
+    as_json: bool = typer.Option(False, "--json", help="Print the board as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress lines."),
+) -> None:
+    """Work through the queue. Stops by itself when a stop rule trips; never approves anything.
+
+    Before the first job of a workflow, that pack's eval suite is run on the offline stand-in (the
+    canary): if a known bad case is accepted, the line does not start. Exit code 0 when nothing
+    failed and the line is not stopped, 2 when a job failed, 8 when the line stopped itself."""
+    def show(event: dict[str, Any]) -> None:
+        if quiet or as_json:
+            return
+        if event["kind"] == "job":
+            err.print(f"  {event['job']}: {event['state']}" + (f" ({event.get('status')})" if event.get("status") else ""))
+        elif event["kind"] == "canary":
+            err.print(f"  canary {event['workflow']}: {event['status']}")
+        elif event["kind"] == "stopped":
+            err.print(f"  [red]line stopped[/]: {escape(event['reason'])}")
+
+    try:
+        board = asyncio.run(factory_mod.run_line(_line(path).root, max_jobs=max_jobs, host=host, on_event=show))
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    if as_json:
+        _json_out(board)
+    else:
+        _print_board(board)
+        waiting = board["counts"].get("waiting", 0)
+        if waiting:
+            out.print(f"{waiting} job(s) wait for a person or the host model: agent-forge factory inbox {board['root']}", soft_wrap=True)
+    if board["stop"]:
+        _exit(EXIT_LINE_STOPPED)
+    if board["counts"].get("failed"):
+        _exit(EXIT_BLOCKED)
+
+
+@factory_app.command("status")
+@_guard
+def factory_status(path: Path = typer.Argument(...), as_json: bool = typer.Option(False, "--json")) -> None:
+    """The board: every job, its state and cost, and whether the line is stopped. Read-only."""
+    board = _line(path).board()
+    _json_out(board) if as_json else _print_board(board)
+
+
+@factory_app.command("inbox")
+@_guard
+def factory_inbox(path: Path = typer.Argument(...), as_json: bool = typer.Option(False, "--json")) -> None:
+    """What waits for a person (approvals, checkpoints, failures, a stopped line) or for the host model."""
+    items = _line(path).inbox()
+    if as_json:
+        _json_out({"inbox": items})
+        return
+    if not items:
+        out.print("nothing is waiting")
+        return
+    for item in items:
+        out.print(f"[bold]{item['kind']}[/]" + (f"  {item['job']}" if item["job"] else "") + (f"  {escape(item['reason'][:160])}" if item["reason"] else ""),
+                  soft_wrap=True)
+        if item.get("approval_package"):
+            out.print(f"  read: {item['approval_package']}", soft_wrap=True)
+        out.print(f"  {item['command']}", soft_wrap=True, markup=False)
+
+
+@factory_app.command("restart")
+@_guard
+def factory_restart(
+    path: Path = typer.Argument(...),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided to restart the line."),
+    note: str = typer.Option("", "--note", help="Why it is safe to continue."),
+) -> None:
+    """Clear a line stop. A human decision: the failures that caused the stop stay on record."""
+    try:
+        cleared = factory_mod.restart_line(_line(path), reviewer, note)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"line restarted by {escape(cleared['restarted_by'])} (was stopped: {escape(cleared['reason'])})", soft_wrap=True)
+
+
+@factory_app.command("retry")
+@_guard
+def factory_retry(
+    path: Path = typer.Argument(...),
+    job_id: str = typer.Argument(..., metavar="JOB_ID"),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided to retry the job."),
+) -> None:
+    """Put a failed or skipped job back in the queue. The line never retries by itself."""
+    try:
+        factory_mod.retry_job(_line(path), job_id, reviewer)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"{job_id} is queued again; its earlier run was kept under runs/_{job_id}.try<n>", soft_wrap=True)
 
 
 @app.command("verify-trace")

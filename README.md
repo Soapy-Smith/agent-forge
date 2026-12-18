@@ -54,6 +54,101 @@ Model line-ups change often; edit the identifiers, no code changes. A pack's off
 responder only ever answers for roles routed to `mock/...` models: a role routed to a real model
 always calls that model, and the trace's `run.offline` event lists which roles were offline.
 
+### Or use it with an assistant instead of an API (host mode)
+
+No key at all: the assistant you are talking to is the model, and agent-forge still enforces the
+contract, budgets and gates.
+
+```bash
+agent-forge-mcp --host-mode                              # as an MCP server for Claude Code / Desktop / Cursor
+agent-forge run verified_brief --host -i question="..."  # or from a shell: pauses with model requests
+agent-forge answer <run_id> <request_id> answer.json     # submit an answer; the run continues through the gates
+```
+
+A run pauses with status `AWAITING_MODEL` (exit code 5) and hands over the exact prompt and reply
+schema; a rejected answer comes back as a repair request with the gate's defect list. Attempts are
+still counted by the runtime. See [docs/HOST_MODE.md](docs/HOST_MODE.md).
+
+## Memory and decision records
+
+Every run keeps a decision record (what was confirmed, rejected or left unverified, attempt by
+attempt), and a repair attempt is told what earlier attempts already lost. Across runs, a pack can
+remember lessons, but only as proposals: they are committed when the run is accepted or approved,
+and dropped when it is not. Each entry carries the run it came from, an expiry date, and the
+conditions under which it still applies. `agent-forge memory list|show|retire|prune` inspects the
+store; `--no-memory` switches it off. See [docs/MEMORY.md](docs/MEMORY.md).
+
+## Team harness
+
+A node can carry a delegation brief (objective, deliverable, what finished means, what is out of
+scope). A `kind: review` node inspects other nodes' accepted output with nothing else in its context
+and under a different model role; a blocking finding sends the work back into the author's repair
+loop, bounded by `max_review_rounds`. A reviewer can only stop work, never accept it, and its own
+output is gated first so an invented objection goes nowhere. `checkpoint: true` pauses the run until
+a human approves a node's output (`agent-forge checkpoint <run> --reviewer NAME`), bound to that
+exact output. See [docs/TEAM.md](docs/TEAM.md).
+
+## Code changes
+
+The `code_change` pack turns a task and a repository into a tested patch. The model only proposes
+file contents: it has no tool that runs anything and never sees a way to change the check command.
+The gate applies the change to a throwaway copy, refuses edits to existing tests and build
+configuration, and runs the repository's own tests in a sandbox (scrubbed environment, resource
+limits, no network where the machine allows it). A reviewer that sees only the task and the patch
+can send it back. Your repository is never modified: the result is `change.patch` and a report, and
+the run always ends waiting for your approval. See
+[the pack README](src/agent_forge/workflows/code_change/README.md).
+
+```bash
+agent-forge run code_change -i task="..." -i repo=/path/to/repo      # add --host to be the model yourself
+agent-forge eval code_change                                         # 12 labelled cases
+```
+
+## Learning loop
+
+Runs feed back in three ways, none of which changes a pack. Memory entries are measured: a run
+reports whether a recalled lesson made a difference, and lessons that never help are retired.
+`agent-forge replay <run>` feeds a past host-mode run's recorded answers to today's gates and says
+whether any decision is now stricter or looser, which turns real runs into a regression suite for
+gate changes. `agent-forge learn` reports first-attempt pass rates and the defects behind repairs.
+See [docs/LEARNING.md](docs/LEARNING.md).
+
+## Factory layer
+
+`agent-forge factory` runs a queue of jobs through the packs unattended. Before a line starts, each
+pack's eval suite must still catch its known bad cases (the canary). The line stops itself after
+too many failures or at its cost cap and waits for a person. It never approves, never retries on its
+own, and lists everything that needs a human in an inbox. See [docs/FACTORY.md](docs/FACTORY.md).
+
+### Use your own documents
+
+```bash
+agent-forge run verified_brief --source report.pdf --source notes.docx -i question="..."
+agent-forge ingest ./documents --out ./corpus      # or convert once and reuse with --corpus-dir
+```
+
+`ingest` turns PDF, DOCX, HTML, Markdown and text into a corpus: it removes page headers and
+footers, joins wrapped lines so sentences stay whole, and warns about pages with no text layer
+(scans), because text that was never extracted cannot be searched or quoted. Workers then search
+the corpus by passage (`search_passages`, `read_passage`, `corpus_outline`), not by whole
+document, and every run records which documents and how many passages reached the model. The
+approval package shows that coverage, including documents that were never retrieved.
+
+### Measure it
+
+```bash
+agent-forge eval verified_brief                       # the pack's suite, under the active profile
+agent-forge eval verified_brief --profile anthropic --baseline eval_reports/<earlier>/report.json
+```
+
+`eval` runs a fixed set of cases end to end and reports how many ended the way they should,
+false accepts (bad work let through), false rejects (good work blocked), repairs that
+recovered, and cost, tokens and tool calls per correctly accepted result. Cases that script a
+misbehaving model run under the mock profile only; the others measure the real model. Exit
+code 6 means a case ended the wrong way or the suite regressed against the baseline. A suite is
+a `suite.yaml` (see `workflows/verified_brief/eval_suite/`); run it whenever the model, a tool,
+a gate or the graph changes.
+
 ## The layers and what each guarantees
 
 | Layer | Module | Guarantee |
@@ -107,8 +202,8 @@ the workspace. A deliverable path only ever holds an accepted artifact: when a n
   evaluates every node again under the changed pack.
 - `--force NODE` runs that node's worker and gates again even though it passed.
 
-Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `APPROVED`, `REJECTED`,
-`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval,
+Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `AWAITING_CHECKPOINT`, `AWAITING_MODEL`, `APPROVED`, `REJECTED`,
+`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way, 7 waiting at a checkpoint, 8 a factory line stopped itself,
 2 blocked, 3 exhausted, 4 failed, 1 usage or configuration error (including a refused resume
 or approval), 130 interrupted with Ctrl-C (the run stays `RUNNING` and can be resumed). A
 worker that calls `sys.exit()` is a failed attempt, never exit code 0.
@@ -192,8 +287,8 @@ Both independent reviews, with every finding and its resolution, are in `docs/re
 ## CLI
 
 `run`, `resume`, `list`, `workflows`, `inspect`, `approve`, `verify-trace`, `validate`,
-`models`, `gates`, `init`, `version`. Every command has `--help`. Useful `run` options:
-`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--force NODE`,
+`models`, `gates`, `init`, `ingest`, `eval`, `pending`, `answer`, `version`. Every command has `--help`. Useful `run` options:
+`--input key=value`, `--inputs-file`, `--profile`, `--corpus-dir`, `--source FILE`, `--host`, `--force NODE`,
 `--approve-tool NAME`, `--tool-budget N`, `--json`. `resume` adds `--no-retry-blocked`,
 `--accept-pack-change` and `--max-resumes N`. `AGENT_FORGE_RUNS` sets the runs directory.
 `verify-trace` checks the hash chain and the anchor in `state.json`.

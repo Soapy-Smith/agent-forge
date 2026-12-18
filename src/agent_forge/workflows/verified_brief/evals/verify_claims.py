@@ -145,6 +145,7 @@ DEFECT_CODES: dict[str, str] = {
     "EVIDENCE_SUPPRESSED": "sources contain sentences that address the question but the packet reports no claim",
     "CONFLICT_UNREPORTED": "two retrieved sentences give different figures for the same quantity and are not both reported",
     "GAP_NOT_MEANINGFUL": "a gap is too short, or says more than what is missing (it may only reuse the question's words)",
+    "REVIEW_FINDING_UNRESOLVED": "a claim sent back by the fidelity reviewer still leaves out the words the reviewer named",
     "UPSTREAM_TAMPERED": "an upstream evidence file in the workspace differs from the output its node was accepted with",
     "CLAIM_NOT_IN_EVIDENCE": "the brief contains a claim id that the merged upstream evidence does not contain",
     "CLAIM_ALTERED": "a claim of the brief differs from the upstream claim with the same id",
@@ -635,6 +636,33 @@ def _evidence_defects(out: dict[str, Any], branch: str, question: str | None, ma
     return defects, good, fatal, hashes
 
 
+def _review_defects(out: dict[str, Any], findings: list[Any]) -> list[Defect]:
+    """While a packet is reworked after the fidelity review: every finding must be resolved.
+
+    A finding names a quote and the words of it that the claim left out. It is resolved when every
+    claim that still uses that quote has those words in its text (or the quote is no longer used;
+    the recall rules decide separately whether dropping it is allowed).
+    """
+    defects: list[Defect] = []
+    claims = [c for c in out.get("claims") or [] if isinstance(c, dict)]
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        quote, missing = R.normalise(f.get("quote")), R.fold(f.get("evidence"))
+        if not quote or not missing:
+            continue
+        for c in claims:
+            if R.normalise(c.get("quote")) == quote and missing not in R.fold(c.get("text")):
+                defects.append(_d(
+                    "REVIEW_FINDING_UNRESOLVED", f"claims/{c.get('id')}/text",
+                    f"the reviewer found that this claim leaves out \"{_cut(f.get('evidence'), 80)}\" from its quote, "
+                    "and the text still leaves it out",
+                    f"Put the words \"{_cut(f.get('evidence'), 80)}\" back into the text of claim {c.get('id')}, "
+                    "or use the whole quote as the text.",
+                ))
+    return defects
+
+
 def _max_claims(ctx: HookContext) -> int | None:
     value = _run_inputs(ctx).get("max_claims")
     try:
@@ -653,6 +681,7 @@ def check_evidence(ctx: HookContext, cfg: dict[str, Any]) -> GateVerdict:
     inputs = _run_inputs(ctx)
     question = str(inputs["question"]) if inputs.get("question") is not None else None
     defects, good, fatal, hashes = _evidence_defects(out, ctx.node_id, question, _max_claims(ctx), corpus, cfg)
+    defects += _review_defects(out, ctx.extra.get("review_findings") or [])
 
     if cfg["require_artifact_match"] and ctx.workspace:
         rel = cfg.get("artifact_path") or next(iter(ctx.artifacts.values()), None)
@@ -843,7 +872,8 @@ def _upstream_packets(ctx: HookContext, cfg: dict[str, Any], corpus: _Corpus, qu
     ws = Path(ctx.workspace).resolve() if ctx.workspace else None
     pinned = ctx.extra.get("upstream")
     if isinstance(pinned, dict) and pinned:
-        packets = {str(k): v for k, v in pinned.items() if isinstance(v, dict)}
+        # only evidence packets: the fidelity review is upstream of the brief too, but it is not evidence
+        packets = {str(k): v for k, v in pinned.items() if isinstance(v, dict) and "claims" in v}
         if ws is not None:
             for rel in cfg["evidence_files"] or []:
                 branch = Path(str(rel)).stem

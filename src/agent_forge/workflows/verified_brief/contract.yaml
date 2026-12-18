@@ -2,14 +2,16 @@
 # Workers may edit the run workspace; they can never edit this file, workflow.yaml, evals/, workers/,
 # mock.py or the bundled corpus.
 name: verified_brief
-version: 0.2.0
+version: 0.6.0
 description: >
   Answer a question from a read-only corpus with a brief built only from verbatim, whole-sentence
   quotes of the sources. Supporting and adversarial evidence are gathered in parallel; the brief is
   rendered deterministically from the verified claims. The gate proves that each quote exists, that
   a claim adds no figure, word or negation to its quote, and that reported counter-evidence is shown.
-  It cannot prove that a claim which shortens its quote still means the same: review the claim-to-quote
-  table in the approval package for that.
+  It cannot prove that a claim which shortens its quote still means the same. A reviewer with a clean
+  context judges exactly that and can send a claim back; its verdicts are checked in code, and a
+  shortened claim may not drop a listed qualifying word. Beyond that list the judgement is a model's:
+  the claim-to-quote table in the approval package is there for a human to check.
 
 inputs:
   question:   {type: string,  required: true,  description: The question the brief must answer.}
@@ -23,16 +25,26 @@ required_outputs:
 
 # The tool list is the boundary: only these four tools exist for the workers, so there is no network
 # access to forbid separately. To allow the web, add fetch_url here AND set policy.network_allowlist.
-allowed_tools: [search_corpus, read_file, write_file, list_dir]
+allowed_tools: [search_passages, read_passage, corpus_outline, search_corpus, read_file, write_file, list_dir,
+                note_decision, recall, remember, memory_feedback]
+
+# Cross-run memory. This pack remembers only which searches found cited evidence, and only for the exact
+# corpus they were learned on (the entry stops applying when any corpus file changes). Entries are
+# proposals until the run is accepted. Remove this section to run with no memory at all.
+memory:
+  read: [corpus]
+  write: [corpus]
+  ttl_days: 90
 # Workers only ever write JSON and markdown. Anything executable is refused.
 forbidden_actions:
   - write:*.py
   - write:*.sh
 
 max_attempts: 3
-# Retrieval is cached per node, so a run needs 8 + 9 + 2 tool calls and each retry adds 1 or 2.
-# 3 attempts on every node is 27; 40 leaves headroom without hiding a runaway loop.
-tool_budget: 40
+# Retrieval is cached per node, so a run needs 8 + 9 + 1 + 2 tool calls and each retry adds 1 or 2.
+# One rework after a review adds about 4 (the branch writes its packet again, the reviewer its report);
+# 48 covers a rework on both branches plus a few gate repairs without hiding a runaway loop.
+tool_budget: 48
 cost_cap_usd: 1.00
 timeout_s: 600
 
@@ -64,6 +76,10 @@ gates:
       target: evals/verify_claims.py:gate
       matcher: "^(discover|challenge)$"
       config: {kind: evidence, min_claims: 1}
+    - name: verify_review
+      type: python
+      target: evals/verify_review.py:gate
+      matcher: "^review$"
     - name: verify_brief
       type: python
       target: evals/verify_claims.py:gate
@@ -80,6 +96,7 @@ definition_of_done:
   - "Every claim cites a source and quotes one or more whole sentences of it, verbatim (CITATION_MISSING, QUOTE_NOT_IN_SOURCE, QUOTE_NOT_WHOLE_SENTENCE, QUOTE_TOO_SHORT)."
   - "No claim adds a figure, a word or a negation to its quote, or reorders it (CLAIM_EXCEEDS_QUOTE)."
   - "Each evidence branch answers the run's question, stays within max_claims, reports sentences that address the question and both sides of every detected figure conflict (QUESTION_MISMATCH, TOO_MANY_CLAIMS, EVIDENCE_SUPPRESSED, CONFLICT_UNREPORTED)."
+  - "Every claim that shortens its quote was judged by a reviewer that saw only claim and quote; a claim that leaves out a qualifying word is sent back until the word is restored (REVIEW_INCOMPLETE, REVIEW_MISSED_QUALIFIER, FINDING_NOT_GROUNDED, REVIEW_FINDING_UNRESOLVED)."
   - "The brief's claims and sources are exactly claims and sources of the accepted upstream evidence (CLAIM_NOT_IN_EVIDENCE, CLAIM_ALTERED, SOURCES_MISMATCH, UPSTREAM_TAMPERED)."
   - "Every upstream counter-claim is in the brief and is shown in its own words under 'Contested or adverse evidence' in brief.md (CONTRADICTION_UNADDRESSED)."
   - "The body of the brief is the deterministic rendering of its claims, caveats and sources; the title only reuses words of the question (BODY_NOT_RENDERED, TITLE_UNSUPPORTED, UNCITED_STATEMENT, RAW_HTML, CODE_FENCE, HEADING_NOT_ALLOWED)."

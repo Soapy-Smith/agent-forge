@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agent_forge.runtime.memory import DecisionLog, Proposals, settle_run_memory
 from agent_forge.runtime.state import (
     RunStore,
     atomic_write_text,
@@ -374,6 +375,32 @@ def _traceability(output: Any) -> tuple[list[dict[str, Any]], list[str]]:
     return rows, flags
 
 
+def _coverage_reports(workspace: Path) -> list[dict[str, Any]]:
+    """Retrieval coverage reports a workflow left in its workspace (any `*.coverage.json`, by convention:
+    {branch, queries, passages_total, passages_retrieved, documents: [{path, passages, retrieved}], never_retrieved})."""
+    out = []
+    for path in sorted(workspace.rglob("*.coverage.json")):
+        if ".git" in path.parts or "rejected" in path.parts or path.stat().st_size > 2_000_000:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("documents"), list):
+            data["_file"] = path.relative_to(workspace).as_posix()
+            out.append(data)
+    return out
+
+
+def _coverage_documents(reports: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    docs: dict[str, int] = {}
+    for rep in reports:
+        for d in rep.get("documents") or []:
+            if isinstance(d, dict) and d.get("path"):
+                docs.setdefault(str(d["path"]), int(d.get("passages") or 0))
+    return sorted(docs.items())
+
+
 def _fmt_cap(value: Any) -> str:
     if value is None:
         return "-"
@@ -475,6 +502,9 @@ def build_approval_package(
     # ---- render ------------------------------------------------------------------ #
     md: list[str] = [f"# Approval package: {contract.name} - run `{run_id}`", ""]
     verdict_line = "ready for review" if status in {"ACCEPTED", "AWAITING_APPROVAL"} else "NOT accepted by the gates"
+    waiting_checkpoints = list(state.get("pending_checkpoints") or result.get("pending_checkpoints") or [])
+    if status == "AWAITING_CHECKPOINT":
+        verdict_line = "paused at a checkpoint: not finished, a human decision is needed before the rest runs"
     md += [
         f"**Status:** `{status}` ({verdict_line})  ",
         f"**Contract:** {contract.name} v{contract.version}  ",
@@ -488,6 +518,21 @@ def build_approval_package(
     ]
     if contract.description:
         md += [contract.description.strip(), ""]
+
+    spec_nodes = {n.id: n for n in (workflow.nodes if workflow else [])}
+    if status == "AWAITING_CHECKPOINT" and waiting_checkpoints:
+        md += ["## Checkpoint: your decision is needed", ""]
+        for cp in waiting_checkpoints:
+            held = [n.id for n in spec_nodes.values() if cp in n.depends_on]
+            md += [(f"The output of `{cp}` passed its gates. Nothing that depends on it "
+                   f"({', '.join(f'`{h}`' for h in held) or '-'}) has run."), ""]
+            node = spec_nodes.get(cp)
+            for name, rel in (node.artifacts.items() if node else []):
+                block, _ = _render_artifact(store.workspace, name, rel, f"written by {cp}")
+                md += [block, ""]
+        md += ["Approve to let the run continue, or reject to end it. The approval is bound to this exact output:",
+               "", _fence(f"agent-forge checkpoint {run_id} --reviewer <name>\n"
+                          f'agent-forge checkpoint {run_id} --reject --note "..."', "bash"), ""]
 
     md += ["## 1. Definition of done", ""]
     md += [f"- [ ] {item}" for item in contract.definition_of_done] or ["_The contract lists no definition of done._"]
@@ -519,6 +564,97 @@ def build_approval_package(
         md += [""]
     else:
         md += ["_The final output carries no `claims` / `sources`; nothing to trace._", ""]
+
+    coverage = _coverage_reports(store.workspace)
+    if coverage:
+        # What retrieval looked at bounds what the artifact can know: show the blind spots to the reviewer.
+        md += ["### Retrieval coverage", ""]
+        for rep in coverage:
+            never = rep.get("never_retrieved") or []
+            md.append(f"- **{_cell(rep.get('branch') or rep['_file'], 40)}**: {rep.get('passages_retrieved', 0)} of "
+                      f"{rep.get('passages_total', 0)} passages reached the model, from {len(rep.get('queries') or [])} "
+                      f"search queries. Documents never retrieved: {', '.join(_cell(n, 60) for n in never) or 'none'}.")
+        md += ["", _table(["document", "passages", *[_cell(r.get("branch") or r["_file"], 20) for r in coverage]], [
+            [doc, total, *[next((d.get("retrieved", 0) for d in r.get("documents") or [] if d.get("path") == doc), 0)
+                           for r in coverage]]
+            for doc, total in _coverage_documents(coverage)
+        ]), ""]
+
+    # ---- team: who was asked to do what, who checked whom, what a human signed off ---- #
+    node_records = state.get("nodes") or {}
+    briefs = {n.id: n.brief.model_dump(mode="json") for n in spec_nodes.values() if n.brief}
+    reviews_info = dict(state.get("reviews") or {})
+    review_rows: list[list[Any]] = []
+    team_reviews: dict[str, Any] = {}
+    for rid, info in reviews_info.items():
+        rec = node_records.get(rid) or {}
+        history = list(rec.get("review_history") or [])
+        team_reviews[rid] = {**info, "rounds_used": int(rec.get("review_rounds") or 0),
+                             "state": rec.get("review_state") or "", "history": history}
+        independence = {True: "a different model", False: "the same model, separate context",
+                        None: "not known"}[info.get("distinct_model")]
+        for n_pass, h in enumerate(history, 1):
+            blocking = [f for fs in (h.get("blocking") or {}).values() for f in fs]
+            review_rows.append([rid, f"{info.get('role')} ({info.get('model') or '?'})", independence, n_pass,
+                                len(blocking), len(h.get("advisory") or []),
+                                _cell("; ".join(f"{f.get('target_node')}/{f.get('location')}: {f.get('problem')}"
+                                                for f in blocking) or "-", 260)])
+        if not history:
+            review_rows.append([rid, f"{info.get('role')} ({info.get('model') or '?'})", independence, "-", "-", "-",
+                                "did not run"])
+    checkpoint_log = dict(state.get("checkpoints") or {})
+    checkpoint_nodes = [n.id for n in spec_nodes.values() if n.checkpoint]
+    if briefs or reviews_info or checkpoint_nodes:
+        md += ["### Team", ""]
+        if briefs:
+            md += ["Delegation briefs (what each node was asked to do):", "",
+                   _table(["node", "objective", "done when", "out of scope"], [
+                       [nid, _cell(b.get("objective"), 200), _cell("; ".join(b.get("done_when") or []) or "-", 240),
+                        _cell("; ".join(b.get("out_of_scope") or []) or "-", 200)] for nid, b in briefs.items()]), ""]
+        if review_rows:
+            md += ["Reviews (a reviewer sees only the output it reviews; it can send work back, never accept it):", "",
+                   _table(["reviewer", "runs as", "compared with the authors", "pass", "blocking", "advisory",
+                           "blocking findings"], review_rows), ""]
+            for rid, tr in team_reviews.items():
+                if tr["rounds_used"]:
+                    md.append(f"- `{rid}` sent work back {tr['rounds_used']} time(s) "
+                              f"(limit {tr.get('max_review_rounds')}); final state: {tr['state'] or 'not finished'}.")
+            md.append("")
+        if checkpoint_nodes:
+            md += ["Checkpoints (human sign-off before the run continues):", "",
+                   _table(["checkpoint", "decision", "by", "at", "note"], [
+                       [cp, (checkpoint_log.get(cp) or {}).get("decision", "pending"),
+                        (checkpoint_log.get(cp) or {}).get("reviewer", "-"),
+                        (checkpoint_log.get(cp) or {}).get("timestamp", "-"),
+                        _cell((checkpoint_log.get(cp) or {}).get("note") or "-", 160)] for cp in checkpoint_nodes]), ""]
+
+    decisions = DecisionLog(store.run_dir).read()
+    if decisions:
+        # What the run established, ruled out or left open: the reviewer sees the dead ends, not only the result.
+        md += ["### Decision record", "", _table(["id", "kind", "node", "attempt", "by", "statement"], [
+            [d.get("id"), d.get("kind"), d.get("node_id") or "-", d.get("attempt") or "-", d.get("source") or "-",
+             _cell(d.get("statement"), 220)] for d in decisions[-60:]
+        ]), ""]
+        if len(decisions) > 60:
+            md += [f"_{len(decisions) - 60} earlier entries are in decisions.jsonl._", ""]
+    recalls = [e for e in events if e.get("kind") == "memory.recall" and e.get("ids")]
+    pending_memory = Proposals(store.run_dir).pending()
+    if recalls or pending_memory:
+        md += ["### Memory", ""]
+        if recalls:
+            used = sorted({i for e in recalls for i in e["ids"]})
+            md.append(f"- Used from earlier runs: {len(used)} entr{'y' if len(used) == 1 else 'ies'} ({', '.join(used)}). "
+                      "Each carries the run it came from; see `agent-forge memory show <id>`.")
+        if pending_memory:
+            fate = {"ACCEPTED": "kept (the run was accepted)", "APPROVED": "kept (approved)",
+                    "AWAITING_APPROVAL": "held until this run is approved; dropped if it is rejected",
+                    "AWAITING_CHECKPOINT": "held until the run finishes",
+                    "AWAITING_MODEL": "held until the run finishes"}.get(status, "dropped (the run did not pass)")
+            md.append(f"- Proposed by this run: {len(pending_memory)}, {fate}.")
+            md += ["", _table(["scope", "kind", "node", "text"], [
+                [p.get("scope"), p.get("kind"), p.get("node_id") or "-", _cell(p.get("text"), 200)] for p in pending_memory
+            ])]
+        md.append("")
 
     md += ["## 4. Workspace changes (first checkpoint -> HEAD)", ""]
     if changes["available"]:
@@ -622,6 +758,11 @@ def build_approval_package(
 
     text = "\n".join(md).rstrip() + "\n"
     twin: dict[str, Any] = {
+        "retrieval_coverage": [{k: v for k, v in r.items() if k != "_file"} for r in coverage],
+        "team": {"briefs": briefs, "reviews": team_reviews, "checkpoints": checkpoint_log,
+                 "pending_checkpoints": waiting_checkpoints},
+        "decisions": decisions, "memory_proposals": pending_memory,
+        "memory_used": sorted({i for e in recalls for i in e["ids"]}),
         "run_id": run_id,
         "status": status,
         "generated_at": generated_at,
@@ -665,6 +806,31 @@ def build_approval_package(
 # --------------------------------------------------------------------------- #
 # decision
 # --------------------------------------------------------------------------- #
+
+
+def checkpoint_blockers(store: RunStore, node_id: str | None, decision: str) -> tuple[str | None, list[str]]:
+    """(the checkpoint a decision would apply to, reasons it cannot be recorded as things stand)."""
+    state = store.load_state()
+    status = str(state.get("status") or "")
+    pending = list(state.get("pending_checkpoints") or [])
+    if status != "AWAITING_CHECKPOINT" or not pending:
+        return None, [f"run {store.run_id} is {status or 'UNKNOWN'}: it is not waiting at a checkpoint"]
+    if node_id is None:
+        if len(pending) > 1:
+            return None, [f"several checkpoints are waiting ({', '.join(pending)}): name one with --node"]
+        node_id = pending[0]
+    elif node_id not in pending:
+        return None, [f"'{node_id}' is not a waiting checkpoint of run {store.run_id} (waiting: {', '.join(pending)})"]
+    problems: list[str] = []
+    if decision == "approved":
+        ok, message = store.verify_trace()
+        if not ok:
+            problems.append(f"the audit trace failed its integrity check ({message})")
+        dirty = store.dirty_paths()
+        if dirty:
+            problems.append("the workspace changed after the run paused: " + ", ".join(dirty[:5])
+                            + ". What you would approve is no longer what the gates checked.")
+    return node_id, problems
 
 
 def decision_blockers(store: RunStore, decision: Literal["approved", "rejected"]) -> list[dict[str, Any]]:
@@ -766,6 +932,9 @@ def record_decision(
         "workspace_dirty": bool(store.dirty_paths()),
         "overrides": sorted(set(overrides or [])),
     }
+    # Memory proposals of a run that needed sign-off are held until now: approval keeps them, rejection drops them.
+    record["memory"] = settle_run_memory(
+        store.run_dir, store.load_state(), "APPROVED" if decision == "approved" else "REJECTED", store.tracer)
     path = store.run_dir / "decision.json"
     if path.is_file():  # keep earlier decisions: an audit record is never silently overwritten
         try:
@@ -779,6 +948,6 @@ def record_decision(
         "approval.decision", decision=decision, status=status, reviewer=reviewer, note=note,
         package_sha256=package_sha, workspace_head=record["workspace_head"], overrides=record["overrides"],
     )
-    # state is written after the event so the stored trace anchor covers the decision itself
+    # state is written after the events so the stored trace anchor covers the decision itself
     store.update_state(status=status, decision={k: v for k, v in record.items() if k != "history"})
     return record
