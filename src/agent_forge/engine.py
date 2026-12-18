@@ -34,6 +34,7 @@ from agent_forge.runtime.contracts import (
 from agent_forge.runtime.gates import GateRunner
 from agent_forge.runtime.graph import Graph, GraphError, GraphNode, GraphRunner, NodeOutcome
 from agent_forge.runtime.harness import Harness, register_builtin_tools
+from agent_forge.runtime.host import HostInputRequired, HostLLM, pending_requests
 from agent_forge.runtime.llm import LLMClient, MockProvider, load_models_config
 from agent_forge.runtime.loop import run_bounded_loop, serialise_output
 from agent_forge.runtime.state import RunStore, now_iso, read_state, stable_hash
@@ -48,6 +49,20 @@ REJECTED_DIR = "rejected"  # workspace/rejected/<node>/...: artifacts of nodes t
 CONFIG_KEYS = ("corpus_dir", "policy_path", "models_path", "profile", "tool_budget")
 
 
+class _CountingHarness:
+    """Transparent harness proxy that counts the tool calls one attempt makes."""
+
+    def __init__(self, inner: Any):
+        self._inner, self.calls = inner, 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def call_tool(self, name: str, args: dict[str, Any], **kwargs: Any) -> Any:
+        self.calls += 1
+        return await self._inner.call_tool(name, args, **kwargs)
+
+
 class EngineError(RuntimeError):
     pass
 
@@ -55,7 +70,7 @@ class EngineError(RuntimeError):
 @dataclass
 class RunResult:
     run_id: str
-    status: str  # ACCEPTED | AWAITING_APPROVAL | BLOCKED | EXHAUSTED | FAILED
+    status: str  # ACCEPTED | AWAITING_APPROVAL | AWAITING_MODEL | BLOCKED | EXHAUSTED | FAILED
     run_dir: Path
     output: Any = None  # the final node's output
     final_node: str = ""
@@ -67,6 +82,7 @@ class RunResult:
     approval_package: Path | None = None
     reason: str = ""
     defects: list[dict[str, Any]] = field(default_factory=list)  # run-level defects (integrity, final check)
+    pending: list[dict[str, Any]] = field(default_factory=list)  # host mode: model requests awaiting an answer
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +90,7 @@ class RunResult:
             "final_node": self.final_node, "output": self.output, "nodes": self.nodes,
             "budget": self.budget, "executed": self.executed, "reused": self.reused,
             "skipped": self.skipped, "reason": self.reason, "defects": self.defects,
+            "pending": self.pending,
             "approval_package": str(self.approval_package) if self.approval_package else None,
         }
 
@@ -243,6 +260,7 @@ async def run_workflow(
     accept_pack_change: bool = False,
     max_resumes: int | None = None,
     tool_budget: int | None = None,
+    host: bool | None = None,
 ) -> RunResult:
     """Run (or resume) a workflow pack end to end and return its terminal RunResult.
 
@@ -281,6 +299,7 @@ async def run_workflow(
         models_path = models_path if models_path is not None else (Path(saved["models_path"]) if saved.get("models_path") else None)
         profile = profile if profile is not None else saved.get("profile")
         tool_budget = tool_budget if tool_budget is not None else saved.get("tool_budget")
+        host = host if host is not None else bool(saved.get("host"))
     elif run_id and (runs_root / run_id / "state.json").exists():
         raise EngineError(f"run {run_id!r} already exists under {runs_root}; resume it or choose another run id")
 
@@ -346,7 +365,7 @@ async def run_workflow(
 
     config = {"corpus_dir": _path_str(corpus_dir), "policy_path": _path_str(policy_path),
               "models_path": _path_str(models_path), "profile": profile,
-              "tool_budget": int(tool_budget) if tool_budget is not None else None}
+              "tool_budget": int(tool_budget) if tool_budget is not None else None, "host": bool(host)}
     store.update_state(
         status="RUNNING", reason="", workflow=contract.name, workflow_version=contract.version,
         workflow_dir=str(workflow_dir), inputs=inputs, manifest=manifest, started_at=now_iso(),
@@ -363,7 +382,7 @@ async def run_workflow(
             store=store, state=state, workflow_dir=workflow_dir, contract=contract, spec=spec, policy=policy,
             manifest=manifest, budget=budget, inputs=inputs, resume=resume, retry_blocked=retry_blocked,
             force=force, models_path=models_path, profile=profile, llm=llm, provider=provider,
-            corpus_dir=corpus_dir, max_parallel=max_parallel,
+            corpus_dir=corpus_dir, max_parallel=max_parallel, host=bool(host),
         )
     except Exception as exc:
         # An engine failure must not leave the run "RUNNING" forever. (BaseExceptions such as
@@ -379,7 +398,7 @@ async def _run(
     *, store: RunStore, state: dict[str, Any], workflow_dir: Path, contract: T.Contract, spec: T.WorkflowSpec,
     policy: Any, manifest: dict[str, str], budget: T.Budget, inputs: dict[str, Any], resume: bool,
     retry_blocked: bool, force: set[str] | None, models_path: Path | None, profile: str | None,
-    llm: T.LLM | None, provider: Any, corpus_dir: Path | None, max_parallel: int,
+    llm: T.LLM | None, provider: Any, corpus_dir: Path | None, max_parallel: int, host: bool = False,
 ) -> RunResult:
     tracer = store.tracer
     approved = store.load_state()["approved_tools"]
@@ -390,6 +409,12 @@ async def _run(
                 cost_cap_usd=budget.cost_cap_usd, manifest_hash=stable_hash(manifest),
                 gates={e.value: [g.name for g in gs] for e, gs in contract.gates.items()})
 
+    host_llm: HostLLM | None = None
+    if llm is None and host:
+        # Host mode: the assistant driving this run is the model. A model call pauses the run with a
+        # request file; the answer is read back on resume. Gates, budgets and the loop are unchanged.
+        llm = host_llm = HostLLM(store, tracer)
+        tracer.emit("run.host_mode", note="model calls are answered by the host assistant, not a provider")
     if llm is None:
         cfg = load_models_config(models_path)
         mock_provider = None
@@ -433,8 +458,16 @@ async def _run(
         node_harness = harness.for_node(node.id)
 
         async def worker(ctx: T.WorkerContext) -> Any:
+            counted = _CountingHarness(ctx.harness)
+            ctx.harness = counted
             try:
                 return await raw_worker(ctx)
+            except HostInputRequired:
+                # The attempt will be replayed from its checkpoint once the host answers: give back the
+                # tool calls it made, so waiting for the model never eats the tool budget.
+                with budget._lock:
+                    budget.tool_calls = max(0, budget.tool_calls - counted.calls)
+                raise
             except SystemExit as exc:  # sys.exit() in a worker is a worker failure, not a run verdict
                 raise RuntimeError(f"worker called sys.exit({exc.code!r})") from exc
 
@@ -522,6 +555,16 @@ async def _run(
                     reject(node.id, f"{res.state.value}: {res.reason}")
                 status = {"ACCEPTED": "ok", "BLOCKED": "blocked", "EXHAUSTED": "failed"}[res.state.value]
                 return NodeOutcome(status=status, output=res.output, detail=info)
+            except HostInputRequired as pause:
+                # Not a failure and not an attempt: drop the half-done attempt's files and wait.
+                scoped = multi and bool(node.artifacts)
+                store.discard_changes(sorted(set(node.artifacts.values())) if scoped else None)
+                rec = store.get_node(node.id) or {}
+                info = {"status": "AWAITING_MODEL", "reason": f"waiting for host answer {pause.request_id}",
+                        "defects": rec.get("defects", []), "attempts": len(rec.get("attempts") or []),
+                        "request_id": pause.request_id}
+                node_info[node.id] = info
+                return NodeOutcome(status="blocked", output=None, detail=info)
             except Exception:
                 reject(node.id, "node raised an exception")
                 raise
@@ -599,6 +642,9 @@ async def _run(
         status, reason = "BLOCKED", "integrity: immutable workflow files changed during the run"
         for n in spec.nodes:  # verdicts reached while the evaluator was being modified are not trusted
             reject(n.id, "integrity")
+    elif any(i.get("status") == "AWAITING_MODEL" for i in nodes.values()):
+        waiting = sorted(i["request_id"] for i in nodes.values() if i.get("status") == "AWAITING_MODEL")
+        status, reason = "AWAITING_MODEL", "waiting for the host model to answer: " + ", ".join(waiting)
     elif gstatus == "ok" and final_ok:
         # Run-level definition of done, whatever the node kinds: every required output is really there.
         missing = _final_output_defects(store, contract)
@@ -641,7 +687,9 @@ async def _run(
     result_dict["graph_mermaid"] = graph.to_mermaid({k: v.get("graph_status", "") for k, v in nodes.items()})
     store.update_state(status=status, reason=reason, budget=budget.snapshot(), final_node=final_node,
                        finished_at=now_iso(), node_summary=nodes, workspace_head=workspace_head,
-                       run_defects=result.defects)
+                       run_defects=result.defects,
+                       host_pending=list(host_llm.raised) if host_llm and status == "AWAITING_MODEL" else [])
+    result.pending = pending_requests(store) if status == "AWAITING_MODEL" else []
     result.approval_package = build_approval_package(
         store, contract=contract, workflow=spec, result=result_dict, manifest=manifest,
         redact_patterns=policy.redact_patterns,

@@ -33,6 +33,7 @@ from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
 from agent_forge.runtime import audit
+from agent_forge.runtime import host as host_mode
 from agent_forge.runtime.contracts import (
     ContractError,
     discover_workflows,
@@ -49,12 +50,15 @@ from agent_forge.runtime.state import RunStore, new_run_id, read_trace
 from agent_forge.runtime.types import Contract, HookEvent, WorkflowSpec
 
 EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
+EXIT_AWAITING_MODEL = 5  # host mode: the run is paused until the host assistant answers its requests
 STATUS_EXIT = {
     "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
     "BLOCKED": EXIT_BLOCKED, "EXHAUSTED": EXIT_EXHAUSTED, "FAILED": EXIT_FAILED, "REJECTED": EXIT_FAILED,
+    "AWAITING_MODEL": EXIT_AWAITING_MODEL,
 }
 STATUS_STYLE = {
     "ACCEPTED": "green", "APPROVED": "bold green", "AWAITING_APPROVAL": "yellow", "RUNNING": "cyan",
+    "AWAITING_MODEL": "yellow",
     "BLOCKED": "red", "EXHAUSTED": "red", "FAILED": "bold red", "REJECTED": "bold red", "SKIPPED": "dim",
     "INTERRUPTED": "yellow",
 }
@@ -409,6 +413,10 @@ def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
         out.print(f"output {name}: {path}" + ("" if exists else "  [red](missing)[/]"), soft_wrap=True)
     if result.approval_package:
         out.print(f"approval package: {result.approval_package}", soft_wrap=True)
+    for req in result.pending:
+        why = "  [red](last answer did not fit the schema)[/]" if req.get("validation_error") else ""
+        out.print(f"request {req['request_id']}: {result.run_dir / 'host' / 'requests' / (req['request_id'] + '.json')}{why}",
+                  soft_wrap=True)
     for hint in _next_steps(result.status, result.run_id):
         out.print(f"[dim]next:[/] {hint}", soft_wrap=True)
     key = next((p for _, p, exists in arts if exists), None)
@@ -419,6 +427,9 @@ def _render_result(result: engine.RunResult, contract: Contract | None) -> None:
 def _next_steps(status: str, run_id: str) -> list[str]:
     if status == "AWAITING_APPROVAL":
         return [f"review the approval package, then: agent-forge approve {run_id} --reviewer <name>  (or --reject)"]
+    if status == "AWAITING_MODEL":
+        return ["read each request file (messages + json_schema) and write the JSON answer to a file, then:",
+                f"agent-forge answer {run_id} <request_id> <answer.json>   (the run continues once every request is answered)"]
     if status in ("BLOCKED", "EXHAUSTED", "FAILED"):
         return [f"agent-forge inspect {run_id}    (per-node defects and the trace summary)",
                 f"agent-forge resume {run_id}     (retry the unfinished nodes; accepted ones are reused)",
@@ -459,6 +470,10 @@ def run(
     force: list[str] = typer.Option(None, "--force", metavar="NODE", help="Re-run this node even if reusable."),
     tool_budget: int = typer.Option(None, "--tool-budget", min=0,
                                     help="Tool-call budget for this run instead of the contract's."),
+    host: bool = typer.Option(
+        False, "--host",
+        help="Host mode: no API. Each model call pauses the run with a request file that the assistant "
+             "driving agent-forge answers (`agent-forge answer`). Gates and budgets are unchanged."),
     as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON (no progress output)."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
 ) -> None:
@@ -485,7 +500,7 @@ def run(
         lambda: engine.run_workflow(
             workflow_dir, inputs, runs_root=root, run_id=run_id, models_path=models, policy_path=policy,
             profile=profile, approved_tools=list(approve_tool or []), corpus_dir=corpus_dir,
-            force=set(force) if force else None, tool_budget=tool_budget,
+            force=set(force) if force else None, tool_budget=tool_budget, host=host or None,
         ),
         root / run_id / "trace.jsonl", progress=not (as_json or quiet),
     )
@@ -550,6 +565,81 @@ def _finish(result: engine.RunResult, contract: Contract | None, as_json: bool) 
     else:
         _render_result(result, contract)
     _exit(STATUS_EXIT.get(result.status, EXIT_FAILED))
+
+
+# --------------------------------------------------------------------------- #
+# host mode: pending / answer
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+@_guard
+def pending(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="A run started with --host."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the full requests (messages and schema) as JSON."),
+) -> None:
+    """Host mode: list the model requests a run is waiting on."""
+    store = _open_run(run_id, runs_root)
+    reqs = host_mode.pending_requests(store)
+    if as_json:
+        _json_out({"run_id": run_id, "status": store.load_state().get("status"), "pending": reqs})
+        return
+    if not reqs:
+        out.print(f"run {run_id} ({_status_text(store.load_state().get('status'))}) is not waiting on the host model")
+        return
+    for req in reqs:
+        out.print(f"[bold]{req['request_id']}[/]  node {req['node_id']}  role {req['role']}  attempt {req['attempt']}")
+        out.print(f"  request: {host_mode.request_path(store, req['request_id'])}", soft_wrap=True)
+        if req.get("validation_error"):
+            out.print(f"  [red]last answer rejected by the schema:[/] {escape(str(req['validation_error'])[:400])}")
+    out.print(f"[dim]next:[/] agent-forge answer {run_id} <request_id> <answer.json>", soft_wrap=True)
+
+
+@app.command()
+@_guard
+def answer(
+    run_id: str = typer.Argument(..., metavar="RUN_ID", help="A run waiting on the host model."),
+    request_id: str = typer.Argument(..., metavar="REQUEST_ID", help="e.g. discover.a1.c1 (see `agent-forge pending`)."),
+    answer_file: Path = typer.Argument(..., metavar="FILE", help="File holding the JSON answer ('-' reads stdin)."),
+    by: str = typer.Option("", "--by", help="Who answered (recorded in the trace), e.g. claude-code."),
+    no_resume: bool = typer.Option(False, "--no-resume", help="Only store the answer; do not continue the run."),
+    runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories live."),
+    as_json: bool = typer.Option(False, "--json", help="Print the RunResult as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No live progress, just the summary."),
+) -> None:
+    """Host mode: submit the answer to one model request; continue the run when none is left.
+
+    The answer is checked against the request's JSON schema and then judged by the same gates as
+    any model output. A rejected answer comes back as the next request, with its defect list."""
+    store = _open_run(run_id, runs_root)
+    _STATE["run_id"] = run_id
+    raw = sys.stdin.read() if str(answer_file) == "-" else answer_file.read_text(encoding="utf-8")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"the answer is not valid JSON: {exc}") from None
+    try:
+        host_mode.submit_answer(store, request_id, value, answered_by=by)
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+    left = host_mode.pending_requests(store)
+    if left or no_resume:
+        waiting = ", ".join(r["request_id"] for r in left) or "none"
+        if as_json:
+            _json_out({"run_id": run_id, "stored": request_id, "still_pending": [r["request_id"] for r in left]})
+        else:
+            out.print(f"stored the answer to {request_id}; still waiting on: {waiting}")
+        _exit(EXIT_AWAITING_MODEL if left else EXIT_OK)
+    state = store.load_state()
+    contract = _load_contract_quiet(state.get("workflow_dir"))
+    if not as_json:
+        err.print(f"[bold]{state.get('workflow', '?')}[/]  all requests answered, continuing run {run_id}")
+    result = _execute(
+        lambda: engine.resume_run(run_id, runs_root=store.run_dir.parent, retry_blocked=False),
+        store.trace_path, progress=not (as_json or quiet),
+    )
+    _finish(result, contract, as_json)
 
 
 # --------------------------------------------------------------------------- #
