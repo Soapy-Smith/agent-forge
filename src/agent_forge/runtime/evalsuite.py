@@ -149,7 +149,7 @@ def _check_expectations(expect: dict[str, Any], result: engine.RunResult) -> lis
 async def run_case(case: dict[str, Any], suite: dict[str, Any], *, runs_root: Path, profile: str | None,
                    models_path: Path | None, mock_active: bool) -> CaseResult:
     base = Path(suite["_path"]).parent
-    workflow_ref = str(case.get("workflow") or suite["workflow"])
+    workflow_ref = str(case.get("workflow") or suite.get("_pack") or suite["workflow"])
     res = CaseResult(id=str(case["id"]), workflow=workflow_ref, should_accept=bool(case["should_accept"]))
     if case.get("responder_factory") and not mock_active:
         res.status, res.outcome = "SKIPPED", "skipped"
@@ -233,8 +233,11 @@ def summarize(results: list[CaseResult]) -> dict[str, Any]:
 
 
 async def run_suite(suite_path: Path, *, out_dir: Path, profile: str | None = None, models_path: Path | None = None,
-                    only: list[str] | None = None) -> dict[str, Any]:
+                    only: list[str] | None = None, pack: Path | None = None) -> dict[str, Any]:
+    """``pack``: test this pack directory instead of the workflow the suite names (for a copy of a pack)."""
     suite = load_suite(suite_path)
+    if pack is not None:
+        suite["_pack"] = str(Path(pack).resolve())
     cfg = load_models_config(models_path)
     active = cfg.active_profile_name(profile)
     _, worker = cfg.resolve_role("worker", profile)

@@ -113,6 +113,13 @@ whether any decision is now stricter or looser, which turns real runs into a reg
 gate changes. `agent-forge learn` reports first-attempt pass rates and the defects behind repairs.
 See [docs/LEARNING.md](docs/LEARNING.md).
 
+## Factory layer
+
+`agent-forge factory` runs a queue of jobs through the packs unattended. Before a line starts, each
+pack's eval suite must still catch its known bad cases (the canary). The line stops itself after
+too many failures or at its cost cap and waits for a person. It never approves, never retries on its
+own, and lists everything that needs a human in an inbox. See [docs/FACTORY.md](docs/FACTORY.md).
+
 ### Use your own documents
 
 ```bash
@@ -196,7 +203,7 @@ the workspace. A deliverable path only ever holds an accepted artifact: when a n
 - `--force NODE` runs that node's worker and gates again even though it passed.
 
 Run statuses: `RUNNING`, `ACCEPTED`, `AWAITING_APPROVAL`, `AWAITING_CHECKPOINT`, `AWAITING_MODEL`, `APPROVED`, `REJECTED`,
-`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way, 7 waiting at a checkpoint,
+`BLOCKED`, `EXHAUSTED`, `FAILED`. CLI exit codes: 0 accepted or awaiting approval, 5 waiting for the host model, 6 an `eval` case ended the wrong way, 7 waiting at a checkpoint, 8 a factory line stopped itself,
 2 blocked, 3 exhausted, 4 failed, 1 usage or configuration error (including a refused resume
 or approval), 130 interrupted with Ctrl-C (the run stays `RUNNING` and can be resumed). A
 worker that calls `sys.exit()` is a failed attempt, never exit code 0.

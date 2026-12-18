@@ -34,6 +34,7 @@ from typer.core import TyperGroup
 
 from agent_forge import __version__, engine
 from agent_forge.runtime import audit, evalsuite, learn, team
+from agent_forge.runtime import factory as factory_mod
 from agent_forge.runtime import host as host_mode
 from agent_forge.runtime import ingest as ingest_mod
 from agent_forge.runtime import memory as memory_mod
@@ -56,6 +57,7 @@ EXIT_OK, EXIT_ERROR, EXIT_BLOCKED, EXIT_EXHAUSTED, EXIT_FAILED = 0, 1, 2, 3, 4
 EXIT_EVAL_FAILED = 6  # `eval`: a case ended the wrong way, or the suite regressed against the baseline
 EXIT_AWAITING_MODEL = 5  # host mode: the run is paused until the host assistant answers its requests
 EXIT_AWAITING_CHECKPOINT = 7  # the run is paused until a human decides on a checkpoint
+EXIT_LINE_STOPPED = 8  # a factory line stopped itself and waits for a person
 STATUS_EXIT = {
     "ACCEPTED": EXIT_OK, "AWAITING_APPROVAL": EXIT_OK, "APPROVED": EXIT_OK,
     "BLOCKED": EXIT_BLOCKED, "EXHAUSTED": EXIT_EXHAUSTED, "FAILED": EXIT_FAILED, "REJECTED": EXIT_FAILED,
@@ -1344,6 +1346,181 @@ def learn_cmd(
         _json_out(report)
     else:
         out.print(text, markup=False, highlight=False)
+
+
+factory_app = typer.Typer(help="Run a queue of jobs unattended through gated workflows (a factory line).", no_args_is_help=True)
+app.add_typer(factory_app, name="factory")
+
+JOB_STYLE = {"passed": "green", "waiting": "yellow", "running": "cyan", "failed": "red", "skipped": "dim", "queued": "white"}
+
+
+def _line(path: Path) -> factory_mod.Line:
+    try:
+        return factory_mod.Line(path)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _print_board(board: dict[str, Any]) -> None:
+    table = Table(box=None, pad_edge=False)
+    for col in ("job", "workflow", "state", "run status", "cost", "detail"):
+        table.add_column(col, overflow="fold")
+    for r in board["jobs"]:
+        detail = f"waiting for {r['waiting_on']}" if r["state"] == "waiting" else (r["reason"] if r["state"] in ("failed", "skipped") else "")
+        if r["after"] and r["state"] == "queued":
+            detail = "after " + ", ".join(r["after"])
+        table.add_row(r["id"], str(r["workflow"]), f"[{JOB_STYLE.get(r['state'], 'white')}]{r['state']}[/]", str(r["status"] or "-"),
+                      f"${float(r['cost_usd'] or 0):.4f}", escape(detail[:120]))
+    out.print(f"[bold]{escape(board['line'])}[/]  {board['root']}", soft_wrap=True)
+    out.print(table)
+    out.print("  ".join(f"{k} {v}" for k, v in sorted(board["counts"].items())) + f"   cost ${board['cost_usd']:.4f}")
+    for name, c in (board.get("canary") or {}).items():
+        out.print(f"canary {escape(name)}: {c['status']}" + (f" ({c.get('cases')} cases, {c.get('false_accepts')} false accepts)" if "cases" in c else f" - {c.get('note', '')}"))
+    if board["stop"]:
+        out.print(f"[red]LINE STOPPED[/]: {escape(board['stop']['reason'])}")
+        out.print(f"next: agent-forge factory restart {board['root']} --reviewer <name>", soft_wrap=True)
+
+
+@factory_app.command("init")
+@_guard
+def factory_init(
+    path: Path = typer.Argument(..., help="Directory of the new line."),
+    workflow: str = typer.Option(None, "--workflow", help="Default workflow for its jobs."),
+    name: str = typer.Option(None, "--name", help="Name of the line (default: the directory name)."),
+) -> None:
+    """Create a factory line: a directory with line.yaml and an empty queue."""
+    try:
+        line = factory_mod.init_line(path, name=name, workflow=workflow)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"created line {line.root}\nadd jobs with: agent-forge factory add {line.root} <job-id> -i key=value", soft_wrap=True)
+
+
+@factory_app.command("add")
+@_guard
+def factory_add(
+    path: Path = typer.Argument(..., help="The line directory."),
+    job_id: str = typer.Argument(..., metavar="JOB_ID"),
+    workflow: str = typer.Option(None, "--workflow", help="Workflow of this job (default: the line's)."),
+    input_: list[str] = typer.Option(None, "--input", "-i", metavar="KEY=VALUE", help="Workflow input (repeatable)."),
+    corpus_dir: Path = typer.Option(None, "--corpus-dir", help="Document folder for this job."),
+    after: list[str] = typer.Option(None, "--after", help="Run only after this job passed (repeatable)."),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Put a job in the queue."""
+    inputs: dict[str, Any] = {}
+    for pair in input_ or []:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            raise CliError(f"--input needs KEY=VALUE, got {pair!r}")
+        try:
+            inputs[key.strip()] = json.loads(value)
+        except ValueError:
+            inputs[key.strip()] = value
+    try:
+        written = factory_mod.add_job(_line(path), job_id, workflow=workflow, inputs=inputs,
+                                      corpus_dir=str(corpus_dir.resolve()) if corpus_dir else None, after=list(after or []), note=note)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"queued {job_id}: {written}", soft_wrap=True)
+
+
+@factory_app.command("run")
+@_guard
+def factory_run(
+    path: Path = typer.Argument(..., help="The line directory."),
+    max_jobs: int = typer.Option(None, "--max-jobs", help="Start at most this many jobs, then return."),
+    host: bool = typer.Option(False, "--host", help="Host mode: jobs pause for the assistant's answers instead of calling an API."),
+    as_json: bool = typer.Option(False, "--json", help="Print the board as JSON."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress lines."),
+) -> None:
+    """Work through the queue. Stops by itself when a stop rule trips; never approves anything.
+
+    Before the first job of a workflow, that pack's eval suite is run on the offline stand-in (the
+    canary): if a known bad case is accepted, the line does not start. Exit code 0 when nothing
+    failed and the line is not stopped, 2 when a job failed, 8 when the line stopped itself."""
+    def show(event: dict[str, Any]) -> None:
+        if quiet or as_json:
+            return
+        if event["kind"] == "job":
+            err.print(f"  {event['job']}: {event['state']}" + (f" ({event.get('status')})" if event.get("status") else ""))
+        elif event["kind"] == "canary":
+            err.print(f"  canary {event['workflow']}: {event['status']}")
+        elif event["kind"] == "stopped":
+            err.print(f"  [red]line stopped[/]: {escape(event['reason'])}")
+
+    try:
+        board = asyncio.run(factory_mod.run_line(_line(path).root, max_jobs=max_jobs, host=host, on_event=show))
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    if as_json:
+        _json_out(board)
+    else:
+        _print_board(board)
+        waiting = board["counts"].get("waiting", 0)
+        if waiting:
+            out.print(f"{waiting} job(s) wait for a person or the host model: agent-forge factory inbox {board['root']}", soft_wrap=True)
+    if board["stop"]:
+        _exit(EXIT_LINE_STOPPED)
+    if board["counts"].get("failed"):
+        _exit(EXIT_BLOCKED)
+
+
+@factory_app.command("status")
+@_guard
+def factory_status(path: Path = typer.Argument(...), as_json: bool = typer.Option(False, "--json")) -> None:
+    """The board: every job, its state and cost, and whether the line is stopped. Read-only."""
+    board = _line(path).board()
+    _json_out(board) if as_json else _print_board(board)
+
+
+@factory_app.command("inbox")
+@_guard
+def factory_inbox(path: Path = typer.Argument(...), as_json: bool = typer.Option(False, "--json")) -> None:
+    """What waits for a person (approvals, checkpoints, failures, a stopped line) or for the host model."""
+    items = _line(path).inbox()
+    if as_json:
+        _json_out({"inbox": items})
+        return
+    if not items:
+        out.print("nothing is waiting")
+        return
+    for item in items:
+        out.print(f"[bold]{item['kind']}[/]" + (f"  {item['job']}" if item["job"] else "") + (f"  {escape(item['reason'][:160])}" if item["reason"] else ""),
+                  soft_wrap=True)
+        if item.get("approval_package"):
+            out.print(f"  read: {item['approval_package']}", soft_wrap=True)
+        out.print(f"  {item['command']}", soft_wrap=True, markup=False)
+
+
+@factory_app.command("restart")
+@_guard
+def factory_restart(
+    path: Path = typer.Argument(...),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided to restart the line."),
+    note: str = typer.Option("", "--note", help="Why it is safe to continue."),
+) -> None:
+    """Clear a line stop. A human decision: the failures that caused the stop stay on record."""
+    try:
+        cleared = factory_mod.restart_line(_line(path), reviewer, note)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"line restarted by {escape(cleared['restarted_by'])} (was stopped: {escape(cleared['reason'])})", soft_wrap=True)
+
+
+@factory_app.command("retry")
+@_guard
+def factory_retry(
+    path: Path = typer.Argument(...),
+    job_id: str = typer.Argument(..., metavar="JOB_ID"),
+    reviewer: str = typer.Option(..., "--reviewer", help="Who decided to retry the job."),
+) -> None:
+    """Put a failed or skipped job back in the queue. The line never retries by itself."""
+    try:
+        factory_mod.retry_job(_line(path), job_id, reviewer)
+    except factory_mod.FactoryError as exc:
+        raise CliError(str(exc)) from exc
+    out.print(f"{job_id} is queued again; its earlier run was kept under runs/_{job_id}.try<n>", soft_wrap=True)
 
 
 @app.command("verify-trace")
